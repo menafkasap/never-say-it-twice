@@ -9,6 +9,8 @@ Every string the plugin stores passes through scrub(). It removes:
 - secrets said in a sentence: "the staging password is hunter2", "API token for staging: ...",
   "log in with password hunter2", "use hunter2 as the password", "login admin:hunter2",
   "the wifi password is correct horse battery staple";
+- in any line that names a secret (password, pw, login, auth, token, key...), every
+  password-shaped word, wherever it stands: "admin login: root / Tr0ub4dor&3";
 - long random-looking strings, base64 with '/' and '+' included;
 - every value in the project's .env files. Those are read into memory when needed and never
   written anywhere.
@@ -102,7 +104,7 @@ http2 opaque bearer stateless stateful ephemeral totp hotp csrf xsrf cors ssl tl
 vault 1password lastpass bitwarden keychain doppler infisical sops dotenv gitignored ci github gitlab aws gcp
 azure heroku vercel netlify docker kubernetes k8s redis postgres mysql sqlite mongo mongodb dynamodb s3 ec2 iam
 ipv4 ipv6 i18n l10n a11y e2e python3 node18 node20 node22 log4j web3 x86_64 arm64 amd64 aarch64 tiktoken
-basic digest
+basic digest auth0 cl100k_base o200k_base p50k_base
 """.split())
 
 # Endings of adjectives and participles: "rotated", "expiring", "configurable", "sensitive".
@@ -214,10 +216,28 @@ _SAID_BEFORE = re.compile(
 # "login admin:hunter2", "credentials are test@example.com:Hunter2!"
 _SAID_AUTH = re.compile(
     r"(?i)\b(?:basic[ \t]+auth|auth|login|log[ \t]+in|logon|sign[ \t]+in|credentials?|creds|account|"
-    r"user(?:name)?)\b[^\n]{0,40}?(?<![\w/:@.-])[\w.@+-]{1,64}:(?P<value>[^\s:/@,;]{3,})")
-# A sentence ends at ";" or a line break, or at ".", "!" or "?" before a space: a final "!" may
-# belong to the password ("... is admin / Admin123!").
-_SENTENCE_END = re.compile(r"[;\n]|[.!?]+(?=\s)")
+    r"user(?:name)?)\b[^\n]{0,40}?(?<![\w/:@.-])(?P<user>[\w.@+-]{1,64}):(?P<value>[^\s:/@,;]{3,})")
+# A line names a secret when it holds one of these words, alone or inside a name: "admin login",
+# "basic auth", "DB_PASSWORD", "authToken". Not "author", "keyboard" or "OAuth".
+_SECRET_WORD = re.compile(
+    r"(?<![A-Za-z])(?i:pass(?:word|wd|phrase|code)s?|pwd|pw|secrets?|tokens?|credentials?|creds?|"
+    r"api[ _-]?keys?|keys?|auth(?:entication|orization)?|logins?|log[ -]?in|sign[ -]?in|pins?|"
+    r"(?:2fa|otp|mfa|backup|recovery|verification)[ _-]?codes?|seed[ _-]?phrase|mnemonic|salt|"
+    r"signatures?|dsn)(?![a-z])")
+# Words with digits or symbols that are still not passwords.
+_NOT_PASSWORD_SHAPED = [
+    re.compile(r"^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$"),                                   # an email address
+    re.compile(r"^@?[\w./-]+@v?\d+(?:\.\d+)*(?:[-+][\w.]+)?$"),                       # react@18.2.0
+    re.compile(r"^[\w.-]+:\d{2,5}$"),                                                 # localhost:8080
+    re.compile(r"^[a-z0-9./_-]+:(?:v?\d+(?:\.\d+)*(?:-[a-z0-9.]+)*|latest|stable|lts)$"),  # postgres:15-alpine
+    re.compile(r"^(?:[\w.<>{}*-]+/){2,}[\w.<>{}*-]*$"),                               # src/v2/auth, a/<id>.png
+    re.compile(r"^[a-z0-9_-]+(?:\.[a-z0-9_-]+)+$"),                                   # db.t3.micro, 1.2.x
+    re.compile(r"^[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+$"),                            # node.js, TotpService.v2
+    re.compile(r"^[A-Z][A-Z0-9]+-\d+$|^CVE-\d{4}-\d+$"),                              # JIRA-1234, CVE ids
+    re.compile(r"^0x[0-9a-fA-F]+$"),                                                  # a hex literal
+    re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+Z?)?$|^\d{1,2}:\d{2}(?::\d{2})?$"),     # dates and times
+    re.compile(r"^[#@][\w.-]+$"),                                                     # #ops, @maria, #123
+]
 _CLAUSE_END = re.compile(r"[,.;!?\n]")
 
 # ---------------------------------------------------------------- random-looking strings
@@ -338,21 +358,38 @@ def _spoken_secret(value: str, quoted: bool, key: str, loose: bool) -> bool:
     return not (len(low) >= 5 and low.endswith(endings))
 
 
-def _strict_secret(token: str) -> bool:
-    """Later in a sentence about a secret, a word only goes when it plainly looks like one:
-    "the password is not hunter2 anymore, it's hunter3"."""
-    low = token.lower()
-    if (len(token) < 5 or _placeholder(token, code=False) or low in _COMMON or low in _TECH
-            or _MEASURE.match(token) or _PATHLIKE.match(token) or _VERSIONISH.match(token)):
+def _joined_words(word: str) -> bool:
+    """Words joined by '-' or '_' with only short or known pieces: db-replica-2, us-east-1,
+    claude-sonnet-4-5, x86_64, HMAC-SHA256. Not Tr0ub4dor-3."""
+    parts = re.split(r"[-_]", word)
+    return len(parts) > 1 and all(
+        p and (p.isalpha() or (p.isalnum() and len(p) <= 4) or p.lower() in _TECH) for p in parts)
+
+
+def _short_hash(word: str) -> bool:
+    """A short commit hash (a1b2c3d, 3f2a9c1e8b7d): hex digits and letters mixed, 7 to 12 long."""
+    switches = sum(1 for a, b in zip(word, word[1:]) if a.isdigit() != b.isdigit())
+    return re.fullmatch(r"[0-9a-f]{7,12}", word) is not None and switches >= 2
+
+
+def _password_shaped(word: str) -> bool:
+    """Letters with digits, or letters with symbols: Tr0ub4dor&3, Pa55word!2024, demo/Spring2024!.
+    Not versions, hosts, paths, emails, issue keys, dates, short commit hashes or joined words."""
+    if len(word) < 5:
         return False
-    if _looks_random(token):
+    if _looks_random(word):
         return True
-    has_digit = any(c.isdigit() for c in token)
-    has_alpha = any(c.isalpha() for c in token)
+    low = word.lower()
+    if (_placeholder(word, code=False) or low in _COMMON or low in _TECH or _MEASURE.match(word)
+            or _PATHLIKE.match(word) or _VERSIONISH.match(word) or _joined_words(word) or _short_hash(word)
+            or any(p.match(word) for p in _NOT_PASSWORD_SHAPED)):
+        return False
+    has_digit = any(c.isdigit() for c in word)
+    has_alpha = any(c.isalpha() for c in word)
     if has_digit and has_alpha:
         return True
-    return (re.search(r"[!@#$%^&*+=~?|\\]", token) is not None and (has_digit or has_alpha)
-            and re.fullmatch(r"[A-Za-z]+[!?]+", token) is None)
+    return (has_alpha and re.search(r"[!@#$%^&*+=~?|\\]", word) is not None
+            and re.fullmatch(r"[A-Za-z]+[!?.]+", word) is None)
 
 
 def _secret_name(name: str) -> bool:
@@ -391,7 +428,7 @@ def _value_span(text: str, start: int, end: int) -> Tuple[int, int, bool]:
 
 def _kind(key: str) -> str:
     low = key.lower()
-    if "pass" in low or low in ("pwd", "pw") or "pin" in low:
+    if low in ("pwd", "pw") or any(w in low for w in ("pass", "pin", "log", "sign", "auth", "cred")):
         return "a password"
     if "token" in low:
         return "a token"
@@ -402,18 +439,26 @@ def _kind(key: str) -> str:
 
 # ---------------------------------------------------------------- finding
 
-def _rest_of_sentence(text: str, pos: int, key: str) -> List[Span]:
-    """Words later in the sentence that plainly look like secrets: "... is admin / Admin123!"."""
-    stop = _SENTENCE_END.search(text, pos)
-    end = min(stop.start() if stop else len(text), pos + 160)
+def _secret_lines(text: str) -> List[Span]:
+    """In a line that names a secret, every password-shaped word, wherever it stands:
+    "admin login: root / Tr0ub4dor&3", "The SMTP password, by the way, is Pa55word!2024"."""
     found: List[Span] = []
-    for match in re.finditer(r"\S+", text[pos:end]):
-        raw = match.group(0)
-        if raw.startswith("`") or re.search(r"\w\(|=", raw):  # code, a call, an assignment
-            continue
-        start, stop_, _ = _value_span(text, pos + match.start(), pos + match.end())
-        if _strict_secret(text[start:stop_]):
-            found.append((start, stop_, _kind(key)))
+    offset = 0
+    for line in text.split("\n"):
+        cue = _SECRET_WORD.search(line)
+        if cue:
+            for match in re.finditer(r"\S+", line):
+                raw = match.group(0)
+                if "=" in raw or "://" in raw or re.search(r"\w\(", raw):
+                    continue  # assignments, URLs and calls have their own checks
+                start, end = match.start(), match.end()
+                while start < end and line[start] in "\"'`*_~([{<":
+                    start += 1
+                while end > start and line[end - 1] in "\"'`*_~)]}>.,;:":
+                    end -= 1
+                if _password_shaped(line[start:end]):
+                    found.append((offset + start, offset + end, _kind(cue.group(0))))
+        offset += len(line) + 1
     return found
 
 
@@ -470,7 +515,6 @@ def _assignments(text: str) -> List[Span]:
             # "Password: hunter2" in prose reads like a sentence.
             if _spoken_secret(value, quoted, name, loose=True):
                 found.append((start, end, _kind(name)))
-            found.extend(_rest_of_sentence(text, end, name))
     for match in _MYSQL_P.finditer(text):
         found.append((match.start(1), match.end(1), "a password"))
     return found
@@ -485,7 +529,6 @@ def _sentences(text: str) -> List[Span]:
         if _spoken_secret(text[start:end], quoted, key, loose=not plural):
             found.append((start, end, _kind(key)))
         found.extend(_passphrase_after(text, start, key, quoted))
-        found.extend(_rest_of_sentence(text, match.end("conn"), key))
     for match in _SAID_BARE.finditer(text):
         start, end, quoted = _value_span(text, *match.span("value"))
         if _spoken_secret(text[start:end], quoted, match.group("key"), loose=False):
@@ -507,7 +550,10 @@ def _sentences(text: str) -> List[Span]:
     for match in _SAID_AUTH.finditer(text):
         start, end, quoted = _value_span(text, *match.span("value"))
         value = text[start:end]
-        if not (value.isdigit() and len(value) <= 5) and _spoken_secret(value, quoted, "password", loose=True):
+        pair = match.group("user") + ":" + value
+        if any(p.match(pair) for p in _NOT_PASSWORD_SHAPED):
+            continue  # localhost:8080, postgres:15-alpine
+        if _spoken_secret(value, quoted, "password", loose=True):
             found.append((start, end, "a password"))
     return found
 
@@ -623,6 +669,7 @@ def find(text: str, env: Iterable[str] = ()) -> List[Span]:
     spans.extend(_url_secrets(text))
     spans.extend(_assignments(text))
     spans.extend(_sentences(text))
+    spans.extend(_secret_lines(text))
     spans.extend((m.start(), m.end(), "a random-looking token")
                  for m in _CANDIDATE.finditer(text) if _looks_random(m.group(0)))
     for value in env:

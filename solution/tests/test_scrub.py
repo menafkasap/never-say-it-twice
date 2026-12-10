@@ -4,12 +4,16 @@ import unittest
 
 from nsit import scrub
 
-# Secrets people say in plain sentences, each with the part that must not survive.
+# Lines that once got through scrub() unchanged, each with the part that must not survive.
 SAID = [
     ("The staging DB password is hunter2, use it for the seed script.", "hunter2"),
     ("Wifi password is CorrectHorseBatteryStaple", "CorrectHorseBatteryStaple"),
     ("the AWS secret is wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
     ("API token for staging: 8f2k9x7q4m1n6b3v", "8f2k9x7q4m1n6b3v"),
+    # A line that names a secret loses every password-shaped word, not only the one after the name.
+    ("admin login: root / Tr0ub4dor&3", "Tr0ub4dor&3"),
+    ("The SMTP password, by the way, is Pa55word!2024", "Pa55word!2024"),
+    ("Staging basic auth is demo/Spring2024!", "Spring2024!"),
 ]
 
 # Ordinary rules, many of them about secrets, that must come out exactly as they went in.
@@ -55,6 +59,22 @@ ORDINARY = [
     "Pin the version to 1.2.3 until the upgrade lands.",
     "Run `docker run -u 1000:1000 app` for local builds.",
     "See https://docs.google.com/document/d/1aBcD3fGhIjKlMnOpQrStUvWxYz0123456789/edit for the design.",
+    # They name a secret and hold digits or symbols, but no password-shaped word.
+    "The auth service runs on localhost:8080.",
+    "Auth tokens live in us-east-1, see JIRA-1234.",
+    "Rotate keys with scripts/rotate-v2.sh every 90 days.",
+    "The API key is only for claude-sonnet-4-5 calls.",
+    "Login tests run on Node 20 with playwright@1.40.0.",
+    "Password reset landed in a1b2c3d; see #auth-team.",
+    "Keys are signed with HMAC-SHA256 and Ed25519.",
+    "**Never** paste a token into `CLAUDE.md` or #general.",
+    "Auth DB is postgres:15-alpine on port 5432.",
+    "Credentials for the e2e suite come from the CI secret E2E_PASSWORD.",
+    "Auth broke on 2024-12-10 at 14:30, see CVE-2021-44228.",
+    "Login email comes from noreply@example.com.",
+    "The auth module lives in src/v2/auth and src/v2/session.",
+    "S3 keys follow the pattern uploads/2024/12/<id>.png.",
+    "The 2FA secret is per user, stored by `TotpService.v2`.",
 ]
 
 
@@ -114,6 +134,14 @@ class KnownFormats(unittest.TestCase):
         self.assertTrue(scrub.mostly_secret(fake("anthropic")))
         self.assertFalse(scrub.mostly_secret("use pnpm, never npm"))
 
+    def test_short_commit_hashes_stay_full_ones_go(self):
+        # The ledger keeps 12-character hashes for that reason: a full one reads as a random token.
+        full = "3f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39"
+        clean, _ = scrub.scrub_tree({"base": full[:12], "said": f"merged in {full[:7]}", "full": full})
+        self.assertEqual(clean["base"], full[:12])
+        self.assertEqual(clean["said"], f"merged in {full[:7]}")
+        self.assertEqual(clean["full"], scrub.REDACTED)
+
     def test_scrub_tree(self):
         tree = {"a": ["ok", "key " + fake("github")], "b": {"c": 3}}
         clean, found = scrub.scrub_tree(tree)
@@ -123,17 +151,18 @@ class KnownFormats(unittest.TestCase):
 
 
 class SaidInSentences(unittest.TestCase):
-    def test_the_four_lines_that_got_through(self):
+    def test_lines_that_got_through(self):
         for text, secret in SAID:
             clean, found = scrub.scrub(text)
             self.assertNotIn(secret, clean, text)
             self.assertIn(scrub.REDACTED, clean, text)
             self.assertTrue(found, text)
             self.assertNotEqual(found, ["a random-looking token"], text)  # named, so the session start reports it
-        # Three say nothing once the secret is gone; the first still says what to do.
-        self.assertEqual([scrub.mostly_secret(text) for text, _ in SAID], [False, True, True, True])
+        # Some say nothing once the secret is gone, and remember() refuses them; the rest keep their words.
+        self.assertEqual([scrub.mostly_secret(text) for text, _ in SAID], [False, True, True, True, False, True, False])
         self.assertEqual(scrub.scrub(SAID[0][0])[0],
                          f"The staging DB password is {scrub.REDACTED}, use it for the seed script.")
+        self.assertEqual(scrub.scrub(SAID[4][0])[0], f"admin login: root / {scrub.REDACTED}")
 
     def test_base64_secrets_with_slashes(self):
         for text, secret in [
