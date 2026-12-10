@@ -8,15 +8,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import audit, gate, scratch, scrub, shell, sync
+from . import audit, ends, gate, scratch, scrub, shell, stale, sync
 from .ledger import Ledger, LedgerError
 from .lock import project_lock
-from .project import LEDGER_REL, RULES_REL, find_root
+from .project import LEDGER_REL, RULES_REL, busy, find_root, git
 
 MEMORY_TOOLS = "mcp__plugin_never-say-it-twice_memory__"
 FILE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -57,6 +58,39 @@ def _context(event: str, text: str, notice: str = "") -> Dict[str, Any]:
     return out
 
 
+def _head(root: Path) -> str:
+    return (git(root, "rev-parse", "--verify", "--quiet", "HEAD") or "").strip()[:12]
+
+
+def _watch(root: Path, ledger: Optional[Ledger], state: Dict[str, Any], end_rules: bool, scan: bool,
+           thorough: bool = True) -> Tuple[List[str], List[str], bool]:
+    """End the rules whose condition is met, and catch lines that name something gone.
+    Returns (notes for Claude, notices for the user, whether the ledger changed).
+    Nothing is touched while git is in the middle of a merge or rebase."""
+    notes: List[str] = []
+    notices: List[str] = []
+    changed = False
+    if busy(root):
+        return notes, notices, changed
+    if end_rules and ledger is not None and ends.pending(ledger):
+        report = ends.check(root, ledger, thorough=thorough)
+        notes.extend(report.notes())
+        notices.extend([report.notice()] if report.notice() else [])
+        changed = report.changed
+    if scan:
+        told = list(state.get("stale_told") or [])
+        found = stale.check(root, ledger, told)
+        notes.extend(found.notes())
+        notices.extend([found.notice()] if found.notice() else [])
+        state["stale_told"] = told + found.keys()
+        changed = changed or found.changed
+    return notes, notices, changed
+
+
+def _notice(notices: List[str]) -> str:
+    return ("never-say-it-twice: " + "; ".join(notices) + ".") if notices else ""
+
+
 # ---------------------------------------------------------------- SessionStart
 
 def session_start(data: Dict[str, Any]) -> Output:
@@ -66,8 +100,9 @@ def session_start(data: Dict[str, Any]) -> Output:
     state = scratch.load(sid)
     if data.get("source") in ("clear", "compact"):
         state["shown"] = []
+        state["stale_told"] = []
     state.setdefault("started", time.time())
-    scratch.save(sid, state)
+    state["head"] = _head(root)
 
     notes: List[str] = []
     notices: List[str] = []
@@ -79,11 +114,11 @@ def session_start(data: Dict[str, Any]) -> Output:
             where = ", ".join(f"{f.file}:{f.lineno}" for f in fixed[:5])
             notes.append(f"Removed a secret from lines the plugin keeps ({where}).")
             notices.append(f"removed a secret from {where}")
+        edited: List[str] = []
+        ended: List[str] = []
         try:
             ledger = Ledger(root)
             edited, ended = sync.follow_edits(root, ledger)
-            if edited or ended:
-                ledger.save(env)
             if edited:
                 notes.append("Followed hand edits to " + ", ".join(f"`{i}`" for i in edited) + ".")
                 notices.append(f"followed {len(edited)} hand edit(s)")
@@ -92,6 +127,12 @@ def session_start(data: Dict[str, Any]) -> Output:
                 notices.append(f"{len(ended)} deleted line(s) now ended")
         except LedgerError as err:
             notes.append(str(err))
+        more, shown, changed = _watch(root, ledger, state, end_rules=True, scan=True)
+        if ledger is not None and (edited or ended or changed):
+            ledger.save(env)
+        notes.extend(more)
+        notices.extend(shown)
+    scratch.save(sid, state)
     by_hand = [f for f in audit.find(root, env) if not f.owned and f.kinds != ["a random-looking token"]]
     for finding in by_hand[:3]:
         notes.append(f"{finding.file}:{finding.lineno} may hold a secret ({', '.join(finding.kinds)}) and is "
@@ -102,8 +143,7 @@ def session_start(data: Dict[str, Any]) -> Output:
         notes.insert(0, summary)
     if not notes:
         return None
-    notice = ("never-say-it-twice: " + "; ".join(notices) + ".") if notices else ""
-    return _context("SessionStart", "never-say-it-twice: " + " ".join(notes), notice)
+    return _context("SessionStart", "never-say-it-twice: " + " ".join(notes), _notice(notices))
 
 
 def _summary(root: Path, ledger: Optional[Ledger]) -> str:
@@ -128,16 +168,36 @@ def _summary(root: Path, ledger: Optional[Ledger]) -> str:
 
 def user_prompt_submit(data: Dict[str, Any]) -> Output:
     prompt = str(data.get("prompt") or "")
-    if prompt.lstrip().startswith("/"):
+    notes, notices = _end_rules_now(_root(data))
+    nudge = ""
+    if not prompt.lstrip().startswith("/"):
+        found = gate.signals(prompt)
+        if gate.fires(found):
+            sid = str(data.get("session_id") or "")
+            state = scratch.load(sid)
+            state["last_signals"] = {"prompt_id": data.get("prompt_id"), "signals": found,
+                                     "strong": gate.strong(found)}
+            scratch.save(sid, state)
+            nudge = gate.NUDGE
+    if not notes and not nudge:
         return None
-    found = gate.signals(prompt)
-    if not gate.fires(found):
-        return None
-    sid = str(data.get("session_id") or "")
-    state = scratch.load(sid)
-    state["last_signals"] = {"prompt_id": data.get("prompt_id"), "signals": found, "strong": gate.strong(found)}
-    scratch.save(sid, state)
-    return _context("UserPromptSubmit", gate.NUDGE)
+    text = " ".join(part for part in (("never-say-it-twice: " + " ".join(notes)) if notes else "", nudge) if part)
+    return _context("UserPromptSubmit", text, _notice(notices))
+
+
+def _end_rules_now(root: Path) -> Tuple[List[str], List[str]]:
+    """The quick check on every prompt, only when a rule waits on a condition: no squash search."""
+    try:
+        if not ends.pending(Ledger(root)):
+            return [], []
+        with project_lock(root):
+            ledger = Ledger(root)
+            notes, notices, changed = _watch(root, ledger, {}, end_rules=True, scan=False, thorough=False)
+            if changed:
+                ledger.save(sorted(scrub.env_values(root)))
+        return notes, notices
+    except LedgerError:
+        return [], []
 
 
 # ---------------------------------------------------------------- PreToolUse
@@ -217,6 +277,48 @@ def pre_tool_use(data: Dict[str, Any]) -> Output:
     return None
 
 
+# ---------------------------------------------------------------- PostToolUse
+
+_MOVES = re.compile(r"(?:^|[\s;&|(])(?:git\s+(?:mv|rm)|mv|rm|rmdir|unlink)\s")
+_FETCHES = re.compile(r"\bgit\s+(?:fetch|pull)\b")
+
+
+def post_tool_use(data: Dict[str, Any]) -> Output:
+    """After a Bash command: when HEAD moved (a merge, pull, checkout, rebase, reset, commit) or the
+    command fetched, check end conditions; when HEAD moved or files were moved or deleted, look for
+    lines that name something gone."""
+    if str(data.get("tool_name") or "") != "Bash":
+        return None
+    tin = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    command = str(tin.get("command") or "")
+    root = _root(data)
+    sid = str(data.get("session_id") or "")
+    state = scratch.load(sid)
+    head = _head(root)
+    head_moved = "head" in state and head != state["head"]
+    files_moved = bool(_MOVES.search(command))
+    fetched = bool(_FETCHES.search(command))
+    if not (head_moved or files_moved or fetched):
+        if "head" not in state:
+            state["head"] = head
+            scratch.save(sid, state)
+        return None
+    state["head"] = head
+    with project_lock(root):
+        try:
+            ledger: Optional[Ledger] = Ledger(root)
+        except LedgerError:
+            ledger = None
+        notes, notices, changed = _watch(root, ledger, state, end_rules=head_moved or fetched,
+                                         scan=head_moved or files_moved)
+        if changed and ledger is not None:
+            ledger.save(sorted(scrub.env_values(root)))
+    scratch.save(sid, state)
+    if not notes:
+        return None
+    return _context("PostToolUse", "never-say-it-twice: " + " ".join(notes), _notice(notices))
+
+
 # ---------------------------------------------------------------- SessionEnd
 
 def session_end(data: Dict[str, Any]) -> Output:
@@ -234,5 +336,6 @@ HANDLERS: Dict[str, Callable[[Dict[str, Any]], Output]] = {
     "SessionStart": session_start,
     "UserPromptSubmit": user_prompt_submit,
     "PreToolUse": pre_tool_use,
+    "PostToolUse": post_tool_use,
     "SessionEnd": session_end,
 }

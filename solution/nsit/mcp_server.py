@@ -49,7 +49,8 @@ _UNTIL = {
     "type": "object",
     "description": ("When it stops applying, only if the user said so. merged: a branch name or \"#12\" "
                     "(into: the branch it merges into, if not the default one). date: YYYY-MM-DD (turn \"until "
-                    "Friday\" into the date). exists / gone: a path, or text that will appear or disappear. "
+                    "Friday\" into the date; it ends the day after). exists / gone: a path or glob, \"path: text\" for "
+                    "text in one file, or a word in the code. "
                     "manual: the condition in words, for \"for now\" or \"until the client signs off\"; the user "
                     "is asked about it on a review date."),
     "properties": {

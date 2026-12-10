@@ -12,6 +12,12 @@
         "hooks": [{ "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run\" hook PreToolUse", "timeout": 10 }]
       }
     ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run\" hook PostToolUse", "timeout": 15 }]
+      }
+    ],
     "SessionEnd": [
       { "hooks": [{ "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run\" hook SessionEnd" }] }
     ]

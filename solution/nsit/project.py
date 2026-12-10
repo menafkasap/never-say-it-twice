@@ -46,12 +46,33 @@ def git(root: Path, *args: str, timeout: float = 5.0) -> Optional[str]:
     return done.stdout if done.returncode == 0 else None
 
 
+def git_input(root: Path, data: str, *args: str, timeout: float = 10.0) -> Optional[str]:
+    """Run git in root with data on stdin. Returns stdout, or None when it fails."""
+    try:
+        done = subprocess.run(["git", "-C", str(root), *args], input=data, capture_output=True, text=True,
+                              timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def busy(root: Path) -> bool:
+    """Is git in the middle of a merge, rebase, cherry-pick or revert? Then files are left alone."""
+    folder = (git(root, "rev-parse", "--git-dir") or "").strip()
+    if not folder:
+        return False
+    here = root / folder  # git gives it relative to root, or absolute
+    return any((here / name).exists()
+               for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"))
+
+
 def tracked_files(root: Path) -> List[str]:
     """Files in the project as POSIX paths relative to root: git's tracked and untracked
     (not ignored) files, or a bounded walk of the folder when it isn't a git repo."""
     out = git(root, "ls-files", "-co", "--exclude-standard", "-z", timeout=10.0)
     if out is not None:
-        return [p for p in out.split("\0") if p]
+        deleted = set((git(root, "ls-files", "-d", "-z") or "").split("\0"))  # gone, but not committed yet
+        return [p for p in out.split("\0") if p and p not in deleted]
     found: List[str] = []
     skip = {".git", "node_modules", ".venv", "venv", "__pycache__"}
     for dirpath, dirnames, filenames in os.walk(root):

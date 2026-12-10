@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import globs, instructions, scrub, textsim
+from . import ends, globs, instructions, scrub, textsim
 from .instructions import Line
 from .ledger import Entry, Ledger, LedgerError
 from .lock import project_lock
@@ -128,6 +128,9 @@ def _clean_until(raw: Any) -> Optional[Dict[str, str]]:
             until[field] = _valid_date(value, field)
     if not set(until) - {"into", "review"}:
         raise Refusal("Not kept: until needs merged, date, exists, gone or manual.")
+    if until.get("date", "9999") < today():
+        raise Refusal(f"Not kept: until.date {until['date']} has already passed. Give a later date, or keep the "
+                      "rule without an end.")
     if "manual" in until and "review" not in until:
         until["review"] = (_dt.date.fromisoformat(today()) + _dt.timedelta(days=REVIEW_DAYS)).isoformat()
     return until
@@ -312,6 +315,10 @@ def _remember(root: Path, args: Any) -> Outcome:
         _check_scope(root, a)
     if a["where"].get("paths"):
         _check_paths(root, a["where"]["paths"])
+    if a["until"]:
+        problem = ends.already_met(root, a["until"])
+        if problem:
+            raise Refusal("Not kept: " + problem)
 
     target: Optional[Target] = None
     if a["replaces"]:
@@ -356,7 +363,11 @@ def _remember(root: Path, args: Any) -> Outcome:
         "where": a["where"],
     }
     if a["until"]:
-        entry["until"] = a["until"]
+        entry["until"] = dict(a["until"], **ends.snapshot(root, a["until"]))
+        branch = str(a["until"].get("merged") or "")
+        if branch and not branch.startswith("#") and ends.branch_ref(root, branch) is None:
+            notes.append(f"There is no branch `{branch}` yet: the rule ends once it exists, gets commits of its "
+                         "own and they are merged.")
     entry.update(breaks=[], stage="remind", history=[{"on": today(), "event": "kept"}])
 
     where_written = _write(root, ledger, entry, target, home_kind, claude_md_rel)

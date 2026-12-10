@@ -188,36 +188,40 @@ The `text` field is only a pointer for finding the line again. The file named in
 
 | `until` | Said like | Met when |
 |---|---|---|
-| `merged: <branch>` or `merged: "#12"` | "until the redesign is merged" | The branch's own commits are in the default branch, or in the branch you named. A branch with no commits of its own yet doesn't count. If the branch has been deleted, the condition is met when a commit naming the branch or `#12` has landed since the rule was kept. This uses git only, with no network calls. |
-| `date: 2026-12-18` | "this week", "until Friday" | The date has passed. |
-| `exists:` or `gone:` a path, or a piece of text in a file | "until the new client is in", "until legacy/ is deleted", "until the `newCheckout` flag is gone" | The path or text exists, or is gone. |
+| `merged: <branch>` or `merged: "#12"` | "until the redesign is merged" | The branch's own commits are in the default branch, or in the branch you named, locally or on `origin` once fetched. Squash and rebase merges count too. A branch with no commits of its own yet doesn't count, unless a merge commit naming it lands. A deleted branch counts when its last seen commit, or a merge naming it, is on the target. `#12` counts when a merge of pull request 12 lands ("Merge pull request #12", "(#12)"); a commit that only mentions #12 doesn't. This uses git only, with no network calls, and keeps commit hashes 12 characters long. |
+| `date: 2026-12-18` | "this week", "until Friday" | The date has passed (the rule ends the day after). |
+| `exists:` or `gone:` a path or glob, `path: text` for text in one file, or a word in the code | "until the new client is in", "until legacy/ is deleted", "until the `newCheckout` flag is gone" | The path, glob, text or word is there, or is gone. Instruction files don't count when looking for a word. |
 | `manual`, with a `review` date | "for now", "until the client signs off" | You or Claude call `end`. On the review date (14 days later by default), Claude asks you once whether the rule still holds. |
+
+A condition that is already met when the rule is kept is refused, and so is a date in the past.
 
 **When it's checked.** End conditions are checked at these points:
 
 - at session start;
-- on every prompt, for rules that have an end condition (a few git calls);
-- after git commands that change history: `merge`, `pull`, `checkout`, `switch`, `rebase` and `reset`;
+- on every prompt, for rules that have an end condition (a few git calls; the search for squash and rebase merges is left to the other points);
+- after a Bash command that moves HEAD (`merge`, `pull`, `checkout`, `switch`, `rebase`, `reset`, `commit`) or fetches;
 - just before a rule would block something, so a rule never blocks after its condition is met.
+
+Nothing is changed while git is in the middle of a merge or rebase.
 
 **When the condition is met.**
 
 - The line comes out of its file. A rules file left empty is deleted.
 - The ledger entry moves to `ended`, with the date and the reason.
-- Claude is told once, for example: "Rule ended: `redesign` was merged into main in a1b2c3d, so the checkout page is open again."
+- Claude is told once, for example: "Rule ended: `redesign` was merged into main in a1b2c3d4e5f6, so the checkout page is open again."
 - You see a one-line notice.
 
 **Stale because the code moved.** The plugin scans every instruction file for anchors: all `CLAUDE.md` files, `.claude/rules/`, and the ledger's own rules.
 
 | Anchor | Example | Still true if | If not, where it went |
 |---|---|---|---|
-| Path or glob | `src/utils/date.ts`, `src/legacy/**` | It exists, or matches a tracked file. | git rename history first, then a single file with the same name. |
+| Path or glob | `src/utils/date.ts`, `src/legacy/**` | It exists, or matches a tracked file. A path git never had, or one it ignores, is left alone. | git rename history first, then a single file with the same name. |
 | Package script | `pnpm test:unit`, `npm run lint` | A `package.json` in the repo has the script. | The closest script name. |
 | make target | `make test` | The `Makefile` has the target. | The closest target. |
-| Dependency | `jest`, `moment` | It's listed in `package.json`, `requirements*.txt` or `pyproject.toml`. | Reported only. |
-| Code name in backticks | `parseInvoice()` | `git grep -w` finds it. | Reported only, with lower confidence. |
+| Dependency | `jest`, `moment` | A manifest lists it (`package.json`, `requirements*.txt`, `pyproject.toml`, `Pipfile`, `Gemfile`, `go.mod`, `Cargo.toml`). | Reported only, when git history shows it was removed. A line that says not to use it ("`date-fns`, not `moment`") is left alone. |
+| Code name in backticks | `parseInvoice()` | `git grep -w` finds it outside the instruction files. | Reported only, when git history shows it was removed. |
 
-The scan runs at session start. It is cached on HEAD and file times, and capped at about a second. It runs again after Bash commands that move or delete files or change HEAD.
+The scan runs at session start, and again after a Bash command that moves HEAD, or moves or deletes files. Each run stops after about a second, and each finding is told once per session.
 
 What happens with a stale line:
 
