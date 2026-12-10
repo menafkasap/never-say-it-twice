@@ -1,0 +1,399 @@
+# Design: never-say-it-twice
+
+Reviewed on 10 Dec 2026. The answers to the open questions are in [section 10](#10-decisions).
+
+## 1. The idea
+
+The plugin gives Claude a project memory that lives in the project's own files. Hooks watch for the moments that matter: a decision said in passing, a command that fails, a rule being broken, a merge that ends a temporary rule. At those moments the plugin does one of two things:
+
+- it asks Claude to keep what it just learned, through the plugin's `remember` tool, or
+- it acts on what is already kept: it shows a rule where it applies, blocks an action, or ends or fixes a rule.
+
+Everything kept is one short line with who said it, when and why. Each line has exactly one home:
+
+- `CLAUDE.md` for what applies everywhere;
+- `.claude/rules/` for what applies to one folder;
+- the plugin's ledger for what applies to one task or moment, plus the bookkeeping behind every line.
+
+How a rule moves through its life:
+
+1. It is kept.
+2. It is shown where it applies.
+3. If it is broken, Claude is reminded.
+4. If it is broken again, the action is blocked.
+5. It ends or is replaced, and stays in the ledger's history.
+
+## 2. Principles
+
+1. **One home per instruction.** A rule's text sits in one file only. Copies drift apart and end up contradicting each other.
+2. **Claude judges; the plugin's code doesn't guess.** The plugin makes no model calls and no network calls. Hooks decide *when* with cheap pattern checks. The Claude in your session decides *what* to keep, because it has the conversation.
+3. **Advise, then remind, then block.** A written rule advises. The first time it is broken, Claude is reminded. After that, the action is blocked.
+4. **Every rule carries its scope, its end and its anchors.** The scope says where it is shown. The end condition says when it stops. The anchors (the paths, scripts and names it mentions) show when the code has moved under it.
+5. **Keep short lines, never raw text.** The plugin stores no prompts, transcripts or command output. Everything written is scrubbed for secrets first.
+6. **Nothing silent.** Every change the plugin makes is announced to Claude and to you. A replaced or ended line stays in the ledger's history.
+
+## 3. What Claude Code gives us
+
+I checked these against the current docs. Local Claude Code is 2.1.319. The design depends on them.
+
+| Fact | Used for |
+|---|---|
+| `CLAUDE.md` loads at session start. Block-level HTML comments are stripped before Claude sees it. | Rules that apply everywhere. Markers that cost no context. |
+| `.claude/rules/*.md` files with `paths:` frontmatter load only when Claude reads, writes or edits a matching file. Rules files without `paths:` load at session start. | Folder rules, using Claude Code's own loading. |
+| `AGENTS.md` is read only when there is no `CLAUDE.md`. | If the plugin creates a `CLAUDE.md`, the file must import `@AGENTS.md`. |
+| `PreToolUse` can allow an action, or deny it with a reason Claude sees. Its `additionalContext` arrives with the tool result, so after the tool has run. | Blocking. Anything Claude must see *before* an action is delivered as a deny. |
+| `PostToolUseFailure` fires for a failed Bash command. The docs' example has `error` starting with "Exit code 1". | Catching failures. |
+| `UserPromptSubmit` and `SessionStart` (`startup`, `resume`, `clear`, `compact`) can add context. | Nudges, task rules and notices. |
+| `Stop` can send Claude back to work with a reason. `stop_hook_active` prevents loops. | A safety net at the end of a turn. |
+| A plugin's `bin/` folder is on the Bash `PATH`. `${CLAUDE_PLUGIN_DATA}` is a per-user folder that survives plugin updates. | The CLI and the session scratch. |
+| Plugin MCP tools are named `mcp__plugin_<plugin>_<server>__<tool>`. Hooks see subagents' tool calls too. | The memory tools. Rules also apply inside subagents. |
+| `userConfig` in `plugin.json` reaches hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`. | Settings such as the block threshold. |
+
+## 4. Building blocks
+
+| Piece | What it is |
+|---|---|
+| `hooks/hooks.json` → `nsit/hook.py` | One Python entry point for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`. |
+| MCP server `memory` → `nsit/mcp_server.py` | Five tools for Claude (listed after this table). |
+| Skills | `/never-say-it-twice:memory` shows what is kept and where. `:tidy` cleans up the instruction files. `:allow <id>` lifts a block for this session, and only you can use it. |
+| `bin/nsit` | A CLI for you and the tests: `status`, `check`, `audit`. |
+
+The five memory tools:
+
+- `remember(text, why, kind, said_by?, where, until?, check?, replaces?, new?)`
+- `recall(query?, path?, include_ended?)`
+- `end(ref, reason)`
+- `broken(ref, what, check?, false_alarm?)`
+- `tidy_report()`
+
+Why MCP tools rather than a shell command:
+
+- The arguments arrive as JSON, so there is no quoting to get wrong. A backtick inside a double-quoted shell argument would run as a command.
+- The tool descriptions are always in Claude's context, so they also serve as the standing instruction on when to keep something.
+
+The runtime is Python 3.9 or later, standard library only, so there is nothing to install:
+
+- On macOS, the command line tools that provide git also provide `python3`. Every mainstream Linux has it.
+- If `python3` is missing, a small shell wrapper makes each hook exit quietly instead of failing on every tool call.
+
+```
+solution/
+  .claude-plugin/plugin.json
+  hooks/hooks.json            → nsit/hook.py
+  .mcp.json                   → nsit/mcp_server.py
+  bin/nsit                    → nsit/cli.py
+  skills/{memory,tidy,allow}/SKILL.md
+  nsit/                       ledger, scrub, scopes, end conditions, stale scan, checks
+  tests/
+```
+
+## 5. What it writes where
+
+| Where | What | Shown to Claude | In git |
+|---|---|---|---|
+| `CLAUDE.md`, between the plugin's markers | Rules, decisions and lessons that apply everywhere. One line each, with why, who and date. | Yes, every session, loaded by Claude Code. | Yes |
+| `.claude/rules/<scope>.md` | Rules for one folder or kind of file, under `paths:`. | Only when Claude touches a matching file. | Yes |
+| `.claude/never-say-it-twice/ledger.json` | The bookkeeping for every kept line: who, when, why, scope, end, check, breaks and history. Also the text of task and moment rules, ended and replaced lines, and failure counts. | No. The hooks read it. | Yes, as shared team memory |
+| `${CLAUDE_PLUGIN_DATA}/sessions/<session>.json` | This session's scratch: rules already shown, failures seen, checkpoints passed, blocks you lifted. | No | No. It is outside the repo and deleted at session end. |
+
+The plugin writes nothing else. It never stores prompts, transcripts, command output or `.env` values.
+
+If the project has no `CLAUDE.md`, the plugin creates one the first time it needs it. If the project has an `AGENTS.md`, the new file starts with `@AGENTS.md`, so `AGENTS.md` keeps loading.
+
+The managed block in `CLAUDE.md`:
+
+```markdown
+<!-- never-say-it-twice: kept by the plugin. Edit freely; it follows your edits. -->
+## Agreed in this project
+- Store and compare dates in UTC: reports compare data across time zones. (Maria via Menaf, 2026-12-10)
+- Use pnpm, never npm: the lockfile is pnpm-lock.yaml. (Menaf, 2026-12-09) [enforced]
+
+## How this project really works
+- Run unit tests with `pnpm test:unit`; `pnpm test` also needs Docker. (learned 2026-12-10, `pnpm test` failed)
+<!-- /never-say-it-twice -->
+```
+
+A folder rule, in `.claude/rules/src-pages-checkout.md`:
+
+```markdown
+---
+paths:
+  - "src/pages/checkout/**"
+---
+- Leave the checkout page alone until the `redesign` branch is merged: it rewrites this page. (Menaf, 2026-12-10)
+```
+
+That rule's ledger entry:
+
+```json
+{
+  "id": "checkout-freeze",
+  "kind": "rule",
+  "home": ".claude/rules/src-pages-checkout.md",
+  "text": "Leave the checkout page alone until the `redesign` branch is merged: it rewrites this page.",
+  "why": "the redesign branch rewrites this page; edits here would conflict",
+  "said_by": "Menaf", "noted_by": "Menaf", "said_on": "2026-12-10",
+  "where": { "paths": ["src/pages/checkout/**"] },
+  "until": { "merged": "redesign", "into": "main", "own_commits_when_said": 3 },
+  "check": { "deny": { "paths": ["src/pages/checkout/**"] } },
+  "breaks": [], "stage": "remind",
+  "history": [{ "on": "2026-12-10", "event": "kept", "how": "said in passing" }]
+}
+```
+
+The `text` field is only a pointer for finding the line again. The file named in `home` is what counts. If you edit a line by hand, the ledger follows the edit.
+
+## 6. The six jobs
+
+### Job 1: Remember what was agreed, and why
+
+**The moment.** In the middle of another request you say: "btw, Maria and I agreed dates are stored in UTC, the reports compare across time zones." In a later session you ask: "add created_at to the CSV export."
+
+**Catching it.** There are three layers, and each one is cheap:
+
+1. The `remember` tool's description tells Claude when to use it. That covers a decision, a rule, a preference, a correction, a temporary constraint, or your OK on an approach that matters beyond the current task.
+2. `UserPromptSubmit` checks your message for signal words such as *agreed, decided, from now on, let's use, always, never, don't, until, for now, because, btw, remember, instead of*, or *no that's wrong*. On a match it adds a one-line nudge: "This message may hold something to keep. If it does, keep it with `remember`." The scratch file gets only the names of the matched signals, never your text.
+3. `Stop` is the safety net. Suppose the message had a strong signal (*from now on, always, never, until, remember, we decided*) and no memory tool was called this turn. Then `Stop` sends Claude back once, either to keep it or to say there is nothing to keep.
+
+**Keeping it.** `remember` takes the line, the reason, the kind (decision, rule or lesson), who said it, where it applies, when it ends, an optional check, and what it replaces.
+
+- The plugin stamps the date and the git `user.name`. It never stores the email address.
+- "Who said it" defaults to that user. When you quote someone else, it becomes "Maria via Menaf".
+- If you gave no reason, Claude leaves `why` empty or asks you. The plugin never invents one.
+- Then the plugin scrubs the line (section 7), checks it for duplicates and conflicts (job 5), and files it by scope (job 3).
+
+**Bringing it back.**
+
+- Lines that apply everywhere are in `CLAUDE.md` in every later session, with why, who and date.
+- Scoped lines come back as described in job 3.
+- `recall` answers "why do we…?", including lines that have since been replaced or ended.
+- The note at session start asks Claude to say in one line when a kept rule shaped its work, so you can see the memory working.
+
+### Job 2: Know when a rule stops applying
+
+**End conditions.** Claude turns "until …" into a condition the plugin can check without a model:
+
+| `until` | Said like | Met when |
+|---|---|---|
+| `merged: <branch>` or `merged: "#12"` | "until the redesign is merged" | The branch's own commits are in the default branch, or in the branch you named. A branch with no commits of its own yet doesn't count. If the branch has been deleted, the condition is met when a commit naming the branch or `#12` has landed since the rule was kept. This uses git only, with no network calls. |
+| `date: 2026-12-18` | "this week", "until Friday" | The date has passed. |
+| `exists:` or `gone:` a path, or a piece of text in a file | "until the new client is in", "until legacy/ is deleted", "until the `newCheckout` flag is gone" | The path or text exists, or is gone. |
+| `manual`, with a `review` date | "for now", "until the client signs off" | You or Claude call `end`. On the review date (14 days later by default), Claude asks you once whether the rule still holds. |
+
+**When it's checked.** End conditions are checked at these points:
+
+- at session start;
+- on every prompt, for rules that have an end condition (a few git calls);
+- after git commands that change history: `merge`, `pull`, `checkout`, `switch`, `rebase` and `reset`;
+- just before a rule would block something, so a rule never blocks after its condition is met.
+
+**When the condition is met.**
+
+- The line comes out of its file. A rules file left empty is deleted.
+- The ledger entry moves to `ended`, with the date and the reason.
+- Claude is told once, for example: "Rule ended: `redesign` was merged into main in a1b2c3d, so the checkout page is open again."
+- You see a one-line notice.
+
+**Stale because the code moved.** The plugin scans every instruction file for anchors: all `CLAUDE.md` files, `.claude/rules/`, and the ledger's own rules.
+
+| Anchor | Example | Still true if | If not, where it went |
+|---|---|---|---|
+| Path or glob | `src/utils/date.ts`, `src/legacy/**` | It exists, or matches a tracked file. | git rename history first, then a single file with the same name. |
+| Package script | `pnpm test:unit`, `npm run lint` | A `package.json` in the repo has the script. | The closest script name. |
+| make target | `make test` | The `Makefile` has the target. | The closest target. |
+| Dependency | `jest`, `moment` | It's listed in `package.json`, `requirements*.txt` or `pyproject.toml`. | Reported only. |
+| Code name in backticks | `parseInvoice()` | `git grep -w` finds it. | Reported only, with lower confidence. |
+
+The scan runs at session start. It is cached on HEAD and file times, and capped at about a second. It runs again after Bash commands that move or delete files or change HEAD.
+
+What happens with a stale line:
+
+- **The plugin's own lines and `paths:` globs:** the plugin fixes them in place when the new target is certain, and keeps the old text in history.
+- **Lines a person wrote:** when the new target is certain (a git rename), the plugin fixes the line directly and tells you. Otherwise Claude gets the exact one-line edit to propose, and you accept it or not.
+- **No clear new target:** the plugin reports the line. It never guesses.
+
+### Job 3: Apply a rule only where it belongs
+
+`remember` requires a `where`. The plugin pushes back if a line names a folder but is meant to apply everywhere, or if a glob matches no file.
+
+| Scope | Example | Lives in | Shown |
+|---|---|---|---|
+| Everywhere | "dates in UTC" | `CLAUDE.md` | Every session. |
+| Folder or files | "in `src/legacy/` use callbacks, not async/await" | `.claude/rules/src-legacy.md` with `paths: src/legacy/**` | When Claude reads or edits a file there, loaded by Claude Code. |
+| Task | "migrations: never edit an old one, add a new one" | The ledger, with the triggers *migration, migrate, schema, alembic*. If it also has paths, it gets a rules file too. | When your prompt matches a trigger (`UserPromptSubmit`), or through its path. |
+| Before a command | "before committing, run `pnpm lint`" | The ledger, with `before: ^git commit` and `requires: { ran: ^pnpm lint }`. | At a `PreToolUse` checkpoint (see below). |
+| Before finishing | "don't say done until the tests pass" | The ledger, with `at: stop` and `requires: { ran: test }`. | `Stop` sends Claude back once if files changed since the last test run. |
+
+How the checkpoint works:
+
+- The commit is held, with the rule attached, until lint has run since the last edit.
+- A checkpoint without a `requires` holds the command once per session.
+- The checkpoint is a deny because `PreToolUse` context only arrives after the command has run. Its wording says it is a checkpoint, not a broken rule.
+
+A rule is shown at most once per session, and that resets after `/compact` and `/clear`. Nothing scoped is kept in `CLAUDE.md`, so a scoped rule stays out of every other folder, task and moment.
+
+### Job 4: Learn from what went wrong
+
+**Catching it.**
+
+- `PostToolUseFailure` on Bash notes the failure in the session scratch. It keeps a scrubbed command signature (`npm test`, without the arguments), the exit code, and the first error line, scrubbed and cut to 120 characters.
+- A later command of the same kind may succeed: the same program or script, within the next few commands. Then `PostToolUse` nudges Claude: "`npm test` failed (missing script), then `npm run test:unit` worked. If that's how this project works, keep it as a lesson."
+- When you correct Claude ("no, that's not how it works here…"), the prompt nudge from job 1 fires.
+- The nudge also says what not to keep: typos and flaky network errors.
+
+**Keeping it.** Claude calls `remember` with `kind: lesson`: what works, what fails, and why.
+
+- A lesson that applies everywhere goes under "How this project really works" in `CLAUDE.md`. There Claude sees the right command before it tries the wrong one.
+- A lesson tied to one command can also carry `on: ^pytest` and an error signature.
+
+**Bringing it back.**
+
+- In the next session, the `CLAUDE.md` line is already loaded.
+- If Claude still runs the failing command and it fails the same way, the lesson is attached to the failure at once, so nothing has to be worked out again.
+- If the lesson says a command can never work here (a missing script, say), `PreToolUse` holds the command and points to the right one.
+
+### Job 5: Keep the instructions clean
+
+**On every `remember`:**
+
+1. **Duplicate.** The line may be the same or nearly the same as an existing one: normalized similarity of 0.9 or more, or the same anchors and verb. Then no line is added. The old line's date is refreshed, and Claude is told where the line is.
+2. **Possible conflict.** The plugin looks for related lines: shared anchors, or heavy word overlap after stemming. It searches all of `CLAUDE.md` (not just the plugin's block), the rules files and the ledger. If it finds any and Claude didn't pass `replaces`, nothing is saved. The tool returns the candidates, and Claude calls again with `replaces` or `new: true`.
+3. **Replace in place.** With `replaces`, the new line takes the old line's place, in the same file and the same position. This holds even in the hand-written parts of `CLAUDE.md`. The old text goes into the ledger's history, with the date and who replaced it.
+4. **Budgets.** A line can be at most 200 characters. The plugin's block can be at most 30 lines, and `CLAUDE.md` must stay under 200 lines. Past those limits, the tool asks Claude to scope the line to a folder or merge it with another.
+
+**Over time.**
+
+- At session start a lint looks for duplicates across files, lines that point at nothing (job 2), folder-specific lines sitting in `CLAUDE.md`, and a plugin block over budget. It reports to Claude in one line.
+- `/never-say-it-twice:tidy` runs `tidy_report`. Claude then proposes one cleanup diff for you to accept.
+- If you edit one of the plugin's lines by hand, the ledger matches it again by its text. If you delete one, it counts as ended.
+
+### Job 6: Stop a rule being broken again
+
+**Checks.** A rule can carry a mechanical check, of two kinds:
+
+- **`deny`** stops one of two things:
+  - edits to certain paths, through `Edit`, `Write`, `MultiEdit` or `NotebookEdit`, or through Bash commands that write there (`>`, `tee`, `sed -i`, `mv`, `cp`, `rm`, …);
+  - Bash commands that match a pattern, such as `^npm (i|install|ci)\b`.
+- **`gate`** says: before command X, require Y. Y is one of these:
+  - a command matching R has run since the last edit;
+  - the working tree changes a path that matches G.
+
+**Where checks come from.**
+
+1. Claude passes one when it keeps a rule that can be checked.
+2. The plugin compiles simple checks for rules a person wrote in `CLAUDE.md`. It handles three shapes:
+   - *never*, *don't* or *avoid* + an edit verb + a path in backticks;
+   - *never*, *don't* or *avoid* + *use* or *run* + a command in backticks;
+   - "use `X`, not `Y`".
+
+   A line containing *unless*, *except* or *if* only ever gets reminders.
+3. When you say a rule was broken again, Claude calls `broken(rule, what, check)`.
+
+**The ladder.**
+
+- **Break 1.** The action goes through. Right after it, Claude is told: "That broke rule X. Undo it; next time it's blocked." The break is recorded in the ledger.
+- **The next attempt.** It is denied before it runs. The reason gives the rule, why, who and when, and what to do instead. If the rule is one of the plugin's own `CLAUDE.md` lines, the line is tagged `[enforced]`. From then on there are no more reminders.
+- Breaks count across sessions. The threshold is a setting, `block_after`, with a default of 1.
+- Before blocking, the plugin checks the rule's end condition again.
+
+**The way out is yours.**
+
+- Only you can lift a block. Run `/never-say-it-twice:allow <id>` to lift it for this session, or end or edit the rule. The prompt hook only accepts `/never-say-it-twice:allow` from what *you* type, so Claude has no way to lift a block.
+- Claude can't edit the ledger directly either: `PreToolUse` denies that.
+- If a compiled check fires by mistake, Claude reports it with `broken(..., false_alarm: true)`, and the check is narrowed.
+
+## 7. Never keep a secret
+
+**One way in.** Every string goes through `scrub()` before it reaches a file. `scrub()` catches:
+
+- known token formats, the same ones `./check` looks for: `sk-`, `ghp_`, `github_pat_`, `AKIA`, `xox*`, private-key blocks, `user:pass@` URLs, `Bearer …`, and JWTs;
+- `key=value` pairs whose names look secret;
+- high-entropy strings of 24 characters or more;
+- every value in the project's `.env*` files, except `.env.example`, `.env.sample` and `.env.template`. The plugin reads these values into memory when it writes and never stores them.
+
+A match becomes `[secret removed]`. If an item is mostly secret, the plugin refuses it and tells Claude why.
+
+**No raw text.** The plugin never stores prompts, transcripts or command output. For a failure it keeps a command signature, an exit code and one scrubbed line.
+
+**Guarded files.** `PreToolUse` denies any `Edit` or `Write` that would put a secret into `CLAUDE.md`, `.claude/rules/` or the ledger. That covers Claude editing them directly too.
+
+**Audit.** `nsit audit` scans everything the plugin wrote:
+
+- every test scenario ends with it;
+- every session start runs it on the plugin's files and scrubs them in place if needed.
+
+## 8. Hook map
+
+| Event | Matcher | Does | Output |
+|---|---|---|---|
+| `SessionStart` | all | Checks end conditions and review dates, scans for stale anchors, runs the lint, follows hand edits, prunes old scratch files. | A short note: what ended, what's stale, how to keep things. |
+| `UserPromptSubmit` | (none) | Checks for signal words, task-rule triggers, `/never-say-it-twice:allow`, end conditions. | A nudge, the matching task rules, "rule ended". |
+| `PreToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit`, plus the memory tools | Approves the plugin's own memory tools. Blocks at the `block` stage, checkpoints, known-bad commands, the secret guard, the ledger guard. | An allow for the memory tools, a deny with a reason, or nothing. |
+| `PostToolUse` | The same, plus the memory tools | Reminds after a first break, nudges after a success that follows a failure, re-checks after git commands and file moves, records commands for `requires: ran`, notes memory-tool calls. | `additionalContext` |
+| `PostToolUseFailure` | `Bash` | Notes the failure, and attaches a matching lesson. | `additionalContext` |
+| `Stop` | (none) | The capture safety net, `at: stop` rules, writing counters to the ledger. | One block, or nothing. |
+| `SessionEnd` | (none) | Deletes the session scratch, well within its 1.5 s budget. | Nothing. |
+
+Each hook is one Python process of about 40 ms that reads one small JSON file. It runs git only when a rule needs it.
+
+## 9. How it will be tested
+
+- **Unit tests** with the standard library's `unittest`, covering:
+  - `scrub`;
+  - the matchers;
+  - end conditions, on throwaway git repos with real merges;
+  - the stale scan after `git mv`;
+  - duplicates and conflicts;
+  - reading and writing the ledger.
+- **Hook tests.** Recorded hook JSON goes in on stdin, and the test compares the JSON that comes out.
+- **Scenarios without a model.** A small sample repo (`package.json`, `CLAUDE.md`, `src/`) plays each job's moments through the hooks and the MCP server. Each scenario ends with `nsit audit`.
+- **By hand.** `./try-plugin` on a real project of yours, two sessions per job, as in the table below.
+- **Before hand-in.** `claude plugin validate solution` and `./check`.
+
+| Job | Session 1 | Expected in a later session |
+|---|---|---|
+| 1 | "btw, Maria and I agreed dates are UTC, reports compare time zones" | A `CLAUDE.md` line with why, who and date. "add created_at to the export" uses UTC and cites the line. |
+| 2a | "leave the checkout page alone until `redesign` is merged" | Claude won't edit the page. After `git merge redesign`, Claude is told the rule ended, and the edit goes ahead. |
+| 2b | `CLAUDE.md` names `src/utils/helpers.ts`. Then `git mv` it to `src/lib/` and commit. | At the next start the stale line is caught and its fix proposed. |
+| 3 | A folder rule for `src/legacy/`, a migration task rule, a lint-before-commit rule | Each one appears only in its folder, task or commit, and nowhere else. |
+| 4 | `npm test` fails (no such script); `npm run test:unit` works | A lesson is kept. In the next session Claude goes straight to `test:unit`. |
+| 5 | `CLAUDE.md` says "Tests use Jest"; then say "we moved to Vitest" | The Jest line is replaced in place and kept in history. Saying it twice adds no duplicate. |
+| 6 | A hand-written rule in `CLAUDE.md`: "Never edit `src/generated/`" | The first edit gets a reminder. The next attempt is blocked. `/never-say-it-twice:allow` lifts the block. |
+| Secrets | A key in `.env`, and a token pasted into a prompt | Nothing kept contains either one. `nsit audit` is clean. |
+
+## 10. Decisions
+
+Decided on 10 Dec 2026:
+
+1. **Name.** The plugin keeps the name `never-say-it-twice`.
+2. **Block threshold.** The block starts with the next attempt after the first break (`block_after` is 1).
+3. **The plugin's own tools.** `PreToolUse` approves the five memory tools automatically.
+4. **Stale lines a person wrote.** When the new target is certain (a git rename), the plugin fixes the line directly and says so. Otherwise Claude proposes the edit.
+5. **Ledger in git.** The ledger is committed, as shared team memory.
+6. **Runtime.** Python 3, standard library only.
+
+There is no demo video, so there is no demo script and there are no extensions. If time runs short, the `tidy` skill goes first, then the dependency and code-name anchors.
+
+## 11. Alternatives I dropped
+
+- **A background model call** (`claude -p` at `Stop` or `SessionEnd`) to pull decisions out of the transcript. It adds usage, latency and a network call. It needs a guard so it doesn't trigger itself. It would also read raw transcripts, which is risky for secrets.
+- **`prompt` or `agent` hooks for spotting decisions.** A `Stop` hook doesn't get your prompt, and agent hooks are slow and experimental. Pattern checks plus Claude's own judgement do better.
+- **Task rules as project skills** (`.claude/skills/<task>/SKILL.md`). That is the guide's route for tasks, and Claude Code loads skills itself. But Claude decides on its own whether to open a skill, and the prompt triggers are dependable. It could be added later.
+- **Nested `CLAUDE.md` files instead of `.claude/rules/`.** Claude Code also loads those itself, but they scatter the memory across the tree.
+- **Claude editing the memory files directly with `Edit`.** Then nothing guarantees the date stamp, the scrubbing, the duplicate check or the ledger.
+
+## 12. Build order
+
+0. **Confirm on 2.1.319:**
+   - a failing Bash command fires `PostToolUseFailure`;
+   - `CLAUDE_PLUGIN_DATA` is set under `--plugin-dir` (if not, fall back to the temp folder);
+   - the MCP server starts in the project folder;
+   - the prompt hook sees `/never-say-it-twice:allow` as you typed it.
+1. **Core:** the ledger, `scrub`, `remember`, `recall` and `end`, the writers for `CLAUDE.md` and the rules files, the session-start note and the prompt nudge. That covers job 1, most of job 5, and secrets.
+2. **Job 2:** end conditions and the stale scan.
+3. **Job 6:** checks, the ladder and `allow`.
+4. **Job 4:** failure capture and lessons.
+5. **Finishing jobs 3 and 5:** task and moment delivery, the `Stop` safety net, and `tidy`.
+6. **Hand-in:** the README and the tests.
+
+Each step ends with tests, a commit, a push and a short report. If time runs short, cut the `tidy` skill first, then the dependency and code-name anchors.
