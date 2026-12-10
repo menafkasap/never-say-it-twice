@@ -1,0 +1,6 @@
+#!/bin/sh
+# Runs the plugin's Python entry point: `run hook <Event>`, `run mcp`, `run cli <command>`.
+# Without python3 it does nothing, so a hook never fails a session.
+command -v python3 >/dev/null 2>&1 || exit 0
+here=$(cd "$(dirname "$0")/.." && pwd)
+exec python3 -I "$here/nsit/main.py" "$@"

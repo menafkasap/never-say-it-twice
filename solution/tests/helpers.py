@@ -41,6 +41,13 @@ def git(root: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
 
 
+def run_plugin(*args: str, stdin: str = "", env: Optional[Dict[str, str]] = None,
+               cwd: Optional[Path] = None) -> "subprocess.CompletedProcess[str]":
+    """Run the plugin the way Claude Code does: through scripts/run."""
+    return subprocess.run(["sh", str(SOLUTION / "scripts" / "run"), *args], input=stdin, capture_output=True,
+                          text=True, timeout=30, env=env, cwd=cwd)
+
+
 class ProjectCase(unittest.TestCase):
     """Each test gets a fresh git project with a person's name set, and today's date pinned."""
 

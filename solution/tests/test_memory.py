@@ -3,6 +3,7 @@
 from helpers import TODAY, ProjectCase, fake, line_of
 
 import json
+import os
 import unittest
 
 from nsit import memory
@@ -76,6 +77,14 @@ class Remember(ProjectCase):
         self.assertIn("Already kept", out.text)
         self.assertEqual(self.read("CLAUDE.md").count("pnpm"), 1)
         self.assertEqual(len(ledger(self)["entries"]), 1)
+
+    def test_saying_it_again_later_refreshes_the_date(self):
+        self.remember(text="Use pnpm, never npm", where="everywhere")
+        os.environ["NSIT_TODAY"] = "2026-12-12"
+        out = self.remember(text="never use npm, use pnpm", where="everywhere")
+        self.assertIn("Its date is now 2026-12-12", out.text)
+        self.assertIn("(Test Person, 2026-12-12)", self.read("CLAUDE.md"))
+        self.assertEqual(ledger(self)["entries"][0]["history"][-1]["event"], "said again")
 
     def test_a_line_a_person_wrote_counts_as_a_duplicate_too(self):
         out = self.remember(text="Keep fixtures small and readable", where="everywhere")

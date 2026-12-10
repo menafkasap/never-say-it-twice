@@ -1,0 +1,6 @@
+#!/bin/sh
+# nsit: never-say-it-twice from the command line. `nsit status`, `nsit audit [--fix]`.
+# Claude Code puts this folder on the Bash PATH while the plugin is enabled.
+command -v python3 >/dev/null 2>&1 || { echo "nsit needs python3" >&2; exit 1; }
+here=$(cd "$(dirname "$0")/.." && pwd)
+exec python3 -I "$here/nsit/main.py" cli "$@"

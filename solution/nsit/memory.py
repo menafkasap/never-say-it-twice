@@ -323,11 +323,12 @@ def _remember(root: Path, args: Any) -> Outcome:
         candidates = _candidates(root, ledger)
         for cand in candidates:
             if textsim.is_duplicate(a["text"], cand.text):
+                note = ""
                 if cand.entry is not None:
-                    cand.entry.setdefault("history", []).append({"on": today(), "event": "said again"})
+                    note = _said_again(root, cand.entry, cand.line)
                     ledger.save(env)
                 where = f"{cand.line.file}:{cand.line.lineno}" if cand.line else "the ledger"
-                return Outcome(True, f"Already kept as {cand.ref} in {where}: {cand.text}\nNothing was added.")
+                return Outcome(True, f"Already kept as {cand.ref} in {where}: {cand.text}\nNothing was added.{note}")
         if not a["new"]:
             related = sorted((c for c in candidates if textsim.is_related(a["text"], c.text)),
                              key=lambda c: -textsim.similarity(a["text"], c.text))[:3]
@@ -373,6 +374,16 @@ def _remember(root: Path, args: Any) -> Outcome:
     if total > CLAUDE_MD_BUDGET:
         message.append(f"Note: {claude_md_rel} has {total} lines; under {CLAUDE_MD_BUDGET} works best.")
     return Outcome(True, "\n".join(message))
+
+
+def _said_again(root: Path, entry: Entry, line: Optional[Line]) -> str:
+    """Note it in history, and refresh the line's date unless the line was edited by hand."""
+    entry.setdefault("history", []).append({"on": today(), "event": "said again"})
+    if entry.get("said_on") == today() or line is None or line.raw.strip() != instructions.render(entry):
+        return ""
+    entry["said_on"] = today()
+    instructions.replace_at(root, line.file, line.lineno, instructions.render(entry))
+    return f" Its date is now {today()}."
 
 
 def _write(root: Path, ledger: Ledger, entry: Entry, target: Optional[Target], home_kind: str,
