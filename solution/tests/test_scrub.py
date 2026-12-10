@@ -4,6 +4,59 @@ import unittest
 
 from nsit import scrub
 
+# Secrets people say in plain sentences, each with the part that must not survive.
+SAID = [
+    ("The staging DB password is hunter2, use it for the seed script.", "hunter2"),
+    ("Wifi password is CorrectHorseBatteryStaple", "CorrectHorseBatteryStaple"),
+    ("the AWS secret is wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+    ("API token for staging: 8f2k9x7q4m1n6b3v", "8f2k9x7q4m1n6b3v"),
+]
+
+# Ordinary rules, many of them about secrets, that must come out exactly as they went in.
+ORDINARY = [
+    "Run unit tests with `pnpm test:unit`",
+    "Store dates in UTC",
+    "Run unit tests with `pnpm test:unit`; `pnpm test` also needs Docker.",
+    "Never edit files in `src/generated/` by hand; run `pnpm codegen` instead.",
+    "Store and compare dates in UTC: reports compare data across time zones.",
+    "Keep handleClick123ForTheButton and getUserAuthenticationToken2 names stable.",
+    "Name tests like itReturnsAnErrorIfIdIsMissing.",
+    "Releases are tagged like Version_2024_12_10_release and v1.2.3.",
+    "See docs/architecture/very-long-file-name-for-the-overview.md first.",
+    "Imports go through `src/components/UserProfileCard/index.ts`.",
+    "Controllers live in app/Http/Controllers/Auth/LoginController.",
+    "Use the development database on localhost:5432.",
+    "Docker images are pinned: use postgres:15-alpine.",
+    "Limit max_tokens: 4096 in the summarizer.",
+    "Set PASSWORD_MIN_LENGTH=12 and TOKEN_TTL=3600 in config.",
+    "The API key is in .env; never paste it into code.",
+    "The password is required for staging.",
+    "The password is stored in 1Password, never in the repo.",
+    "Passwords are hashed with bcrypt and salted.",
+    "Passwords must be at least 12 characters.",
+    "The password policy is strict: 12 characters, one symbol.",
+    "Tokens expire after 15 minutes: refresh them with `auth.refresh()`.",
+    "Tokens are JWTs signed with RS256.",
+    "Tokens are cheap, don't over-optimize prompts.",
+    "The token budget is 200k per request.",
+    "The access token is short-lived; the refresh token is rotated on use.",
+    "The JWT secret comes from `JWT_SECRET` in the environment.",
+    "The secret manager is Doppler; the CLI is `doppler run --`.",
+    "Credentials live in AWS Secrets Manager under `prod/db`.",
+    "Credentials: ask Maria, she has the vault access.",
+    "Secrets: never commit them, use 1Password.",
+    "Our secret sauce is the cache layer, keep it simple.",
+    "Use 1Password as the password manager.",
+    "Use basic authentication only on the internal admin.",
+    "Use the `passwordHash` column, never `password`.",
+    "Set `password: string` in the User type, never log it.",
+    "Ask for the deploy key in #ops, never paste it here.",
+    "Rotate the deploy keys every 90 days.",
+    "Pin the version to 1.2.3 until the upgrade lands.",
+    "Run `docker run -u 1000:1000 app` for local builds.",
+    "See https://docs.google.com/document/d/1aBcD3fGhIjKlMnOpQrStUvWxYz0123456789/edit for the design.",
+]
+
 
 class KnownFormats(unittest.TestCase):
     def test_token_formats_are_removed(self):
@@ -23,27 +76,31 @@ class KnownFormats(unittest.TestCase):
     def test_secret_assignments_lose_their_value(self):
         clean, _ = scrub.scrub("set API_KEY=" + "abc123XYZ987long" + " before starting")
         self.assertIn("API_KEY=" + scrub.REDACTED, clean)
-        clean, _ = scrub.scrub("the db_password: " + "s3cretPassw0rd")
-        self.assertNotIn("s3cretPassw0rd", clean)
+        for text, secret in [("the db_password: s3cretPassw0rd", "s3cretPassw0rd"),
+                             ('"client_secret": "a9Fk2LmQ8zX4"', "a9Fk2LmQ8zX4"),
+                             ("password: str = 'hunter2'", "hunter2"),
+                             ("Run mysql --password hunter2 against staging", "hunter2"),
+                             ("mysql -u root -phunter2 app", "hunter2"),
+                             ("curl -u admin:hunter2 https://api.example.com/health", "hunter2")]:
+            clean, found = scrub.scrub(text)
+            self.assertNotIn(secret, clean, text)
+            self.assertTrue(found, text)
 
     def test_placeholders_and_references_stay(self):
-        for text in ("set API_KEY=${API_KEY} in CI", "token: <your-token>", "password=changeme"):
+        for text in ("set API_KEY=${API_KEY} in CI", "token: <your-token>", "API_KEY=xxxx",
+                     "token: process.env.API_TOKEN", "password: string"):
             clean, found = scrub.scrub(text)
             self.assertEqual(clean, text)
             self.assertEqual(found, [])
 
+    def test_a_default_password_is_still_a_password(self):
+        for text, secret in [("password=changeme", "changeme"), ("DB_PASSWORD=root", "root"),
+                             ("The admin password is admin", "is admin"), ("The password is password", "is password")]:
+            clean, _ = scrub.scrub(text)
+            self.assertNotIn(secret, clean, text)
+
     def test_ordinary_instruction_text_is_left_alone(self):
-        lines = [
-            "Run unit tests with `pnpm test:unit`; `pnpm test` also needs Docker.",
-            "Never edit files in `src/generated/` by hand; run `pnpm codegen` instead.",
-            "Store and compare dates in UTC: reports compare data across time zones.",
-            "Keep handleClick123ForTheButton and getUserAuthenticationToken2 names stable.",
-            "Releases are tagged like Version_2024_12_10_release and v1.2.3.",
-            "See docs/architecture/very-long-file-name-for-the-overview.md first.",
-            "Use the development database on localhost:5432.",
-            "Limit max_tokens: 4096 in the summarizer.",
-        ]
-        for line in lines:
+        for line in ORDINARY:
             clean, found = scrub.scrub(line)
             self.assertEqual(clean, line, found)
 
@@ -63,6 +120,60 @@ class KnownFormats(unittest.TestCase):
         self.assertNotIn(fake("github"), str(clean))
         self.assertEqual(clean["b"], {"c": 3})
         self.assertTrue(found)
+
+
+class SaidInSentences(unittest.TestCase):
+    def test_the_four_lines_that_got_through(self):
+        for text, secret in SAID:
+            clean, found = scrub.scrub(text)
+            self.assertNotIn(secret, clean, text)
+            self.assertIn(scrub.REDACTED, clean, text)
+            self.assertTrue(found, text)
+            self.assertNotEqual(found, ["a random-looking token"], text)  # named, so the session start reports it
+        # Three say nothing once the secret is gone; the first still says what to do.
+        self.assertEqual([scrub.mostly_secret(text) for text, _ in SAID], [False, True, True, True])
+        self.assertEqual(scrub.scrub(SAID[0][0])[0],
+                         f"The staging DB password is {scrub.REDACTED}, use it for the seed script.")
+
+    def test_base64_secrets_with_slashes(self):
+        for text, secret in [
+            ("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+            ("export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "bPxRfiCY"),
+            ("the AWS secret key: je7MtGbClwBF/2Zp9Utk/h3yCo8nvbEXAMPLEKEY", "je7MtGbClwBF"),
+            ("random base64 Zq8+Lm2/Xp4Rt7Wv1Yb9Nc3Kd6Hf0Jg5=", "Xp4Rt7Wv1Yb9"),
+        ]:
+            clean, _ = scrub.scrub(text)
+            self.assertNotIn(secret, clean, text)
+
+    def test_other_ways_people_say_a_secret(self):
+        for text, secret in [
+            ("the password is swordfish", "swordfish"),
+            ("The password is: hunter2", "hunter2"),
+            ("The office wifi password is butterfly", "butterfly"),
+            ("The admin password for prod is 'open sesame', don't share it", "open sesame"),
+            ("The password used for staging is hunter2", "hunter2"),
+            ("the github token we use is abcd1234efgh5678", "abcd1234efgh5678"),
+            ("The password has been changed to Summer2024!", "Summer2024"),
+            ("use hunter2 as the staging password", "hunter2"),
+            ("log in as admin with password swordfish", "swordfish"),
+            ("Login with admin:hunter2 on staging", "hunter2"),
+            ("Credentials: admin / Admin123!", "Admin123"),
+            ("The staging password is not hunter2 anymore, it's hunter3", "hunter3"),
+            ("the deploy key (staging) is 5f9a7c3e1b", "5f9a7c3e1b"),
+            ("The license key is 4X7K-9QP2-M3ZT-8WRL", "9QP2"),
+            ("The PIN is 4821", "4821"),
+            ("Our 2FA backup codes are 1234-5678", "1234-5678"),
+            ("The wifi password is correct horse battery staple, ask Maria if it fails", "horse battery staple"),
+            ("correct horse battery staple is the wifi password", "horse battery staple"),
+            ("The seed phrase is apple banana cherry delta echo fox", "banana cherry"),
+            ("Use 8f2k9x7q4m1n6b3v for staging calls", "8f2k9x7q4m1n6b3v"),
+            ("curl -H 'Authorization: Basic YWRtaW46aHVudGVyMg==' https://api.example.com", "YWRtaW46aHVudGVyMg"),
+            ("Post alerts to https://hooks.example.com/services/T0AB12CD/B0XY34ZW/k9Qm2Lp7Xr4Tn8Vw1Zs6Yb3H",
+             "k9Qm2Lp7Xr4Tn8Vw1Zs6Yb3H"),
+        ]:
+            clean, found = scrub.scrub(text)
+            self.assertNotIn(secret, clean, text)
+            self.assertTrue(found, text)
 
 
 class EnvValues(ProjectCase):

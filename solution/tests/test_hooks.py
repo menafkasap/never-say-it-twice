@@ -148,6 +148,19 @@ class Tools(HookCase):
         self.assertEqual(self.decision(out), "deny")
         self.assertIn("a value from .env", out["hookSpecificOutput"]["permissionDecisionReason"])
 
+    def test_a_secret_said_in_a_sentence_is_denied_too(self):
+        claude_md = str(self.root / "CLAUDE.md")
+        for line, secret in [("The staging DB password is hunter2, use it for the seed script.", "hunter2"),
+                             ("Wifi password is CorrectHorseBatteryStaple", "CorrectHorseBatteryStaple"),
+                             ("the AWS secret is wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+                             ("API token for staging: 8f2k9x7q4m1n6b3v", "8f2k9x7q4m1n6b3v")]:
+            out = self.hook("PreToolUse", tool_name="Edit",
+                            tool_input={"file_path": claude_md, "old_string": "x", "new_string": f"- {line}"})
+            self.assertEqual(self.decision(out), "deny", line)
+            self.assertNotIn(secret, json.dumps(out))
+        self.assertIsNone(self.hook("PreToolUse", tool_name="Edit", tool_input={
+            "file_path": claude_md, "old_string": "x", "new_string": "- The staging DB password is in 1Password."}))
+
     def test_ordinary_edits_are_not_its_business(self):
         token = fake("github")
         self.assertIsNone(self.hook("PreToolUse", tool_name="Edit", tool_input={

@@ -54,7 +54,9 @@ class Ledger:
         return next((e for e in self.entries if e.get("id") == entry_id), None)
 
     def new_id(self, text: str) -> str:
-        return slug(text, (e.get("id", "") for e in self.entries))
+        """A readable id from the line's first words, made from the scrubbed line so it never
+        carries a secret ("staging-db-password-secret", not the password itself)."""
+        return slug(scrub.scrub(text)[0], (e.get("id", "") for e in self.entries))
 
     def add(self, entry: Entry) -> None:
         self.entries.append(entry)

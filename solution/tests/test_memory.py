@@ -206,6 +206,18 @@ class Secrets(ProjectCase):
         for secret in (token, "pay-live-0042-zeta", "hunter2pass"):
             self.assertNotIn(secret, written)
 
+    def test_secrets_said_in_sentences_are_never_kept(self):
+        lines = [("The staging DB password is hunter2, use it for the seed script.", "hunter2"),
+                 ("Wifi password is CorrectHorseBatteryStaple", "CorrectHorseBatteryStaple"),
+                 ("the AWS secret is wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+                 ("API token for staging: 8f2k9x7q4m1n6b3v", "8f2k9x7q4m1n6b3v")]
+        results = [memory.remember(self.root, {"text": line, "where": "everywhere"}).ok for line, _ in lines]
+        self.assertEqual(results, [True, False, False, False])  # only the first says anything without its secret
+        written = self.every_written_file()
+        for _, secret in lines:
+            self.assertNotIn(secret, written)
+        self.assertIn("The staging DB password is [secret removed], use it for the seed script.", self.read("CLAUDE.md"))
+
     def test_a_line_that_is_mostly_secret_is_refused(self):
         out = memory.remember(self.root, {"text": fake("anthropic"), "where": "everywhere"})
         self.assertFalse(out.ok)
