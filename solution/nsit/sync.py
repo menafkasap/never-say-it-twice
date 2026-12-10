@@ -15,9 +15,12 @@ from .ledger import Entry, Ledger
 from .project import today
 
 
-def _split(line_text: str, old_text: str, old_why: str) -> Tuple[str, str]:
-    """Split an edited 'text: why.' line back into text and why, using the old ones as a guide."""
+def _split(line_text: str, old_text: str, old_why: str, why_shown: bool = True) -> Tuple[str, str]:
+    """Split an edited 'text: why.' line back into text and why, using the old ones as a guide.
+    A line that didn't show its why is all text; the why stays as it was."""
     body = line_text.strip().rstrip(".").strip()
+    if not why_shown:
+        return body, old_why.strip().rstrip(".")
     old_text = old_text.strip().rstrip(".;:")
     old_why = old_why.strip().rstrip(".")
     if old_why and body.endswith(": " + old_why):
@@ -44,7 +47,10 @@ def follow_edits(root: Path, ledger: Ledger) -> Tuple[List[str], List[str]]:
             _end(entry)
             ended.append(str(entry["id"]))
             continue
-        text, why = _split(line.text, str(entry.get("text") or ""), str(entry.get("why") or ""))
+        if line.raw.strip() == instructions.render(entry):
+            continue
+        text, why = _split(line.text, str(entry.get("text") or ""), str(entry.get("why") or ""),
+                           instructions.shows_why(entry))
         if (text, why) != (str(entry.get("text") or "").rstrip(".;:"), str(entry.get("why") or "").rstrip(".")):
             entry.setdefault("history", []).append(
                 {"on": today(), "event": "edited by hand", "was": entry.get("text"), "why_was": entry.get("why")})

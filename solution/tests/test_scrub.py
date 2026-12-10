@@ -14,10 +14,18 @@ SAID = [
     ("admin login: root / Tr0ub4dor&3", "Tr0ub4dor&3"),
     ("The SMTP password, by the way, is Pa55word!2024", "Pa55word!2024"),
     ("Staging basic auth is demo/Spring2024!", "Spring2024!"),
+    # The secret's name glued to a prefix, as env names often are.
+    ("PGPASSWORD=Winter2024 psql -h db.internal app", "Winter2024"),
+    ("export PGPASSWORD='Winter2024'", "Winter2024"),
+    ("Set PGPASSWORD to Winter2024 before you run psql.", "Winter2024"),
+    ("MYSQL_PWD=Winter2024 mysql -u root app", "Winter2024"),
 ]
 
 # Ordinary rules, many of them about secrets, that must come out exactly as they went in.
 ORDINARY = [
+    "Connect with `PGPASSFILE=~/.pgpass psql app`, never with a password in the command.",
+    "In the container `PWD=/app`; scripts may read `OLDPWD=/srv/app` too.",
+    "Set `BYPASS_CACHE=1` to skip the cache, and `HOTKEY=F5` reloads the preview.",
     "Run unit tests with `pnpm test:unit`",
     "Store dates in UTC",
     "Run unit tests with `pnpm test:unit`; `pnpm test` also needs Docker.",
@@ -159,7 +167,9 @@ class SaidInSentences(unittest.TestCase):
             self.assertTrue(found, text)
             self.assertNotEqual(found, ["a random-looking token"], text)  # named, so the session start reports it
         # Some say nothing once the secret is gone, and remember() refuses them; the rest keep their words.
-        self.assertEqual([scrub.mostly_secret(text) for text, _ in SAID], [False, True, True, True, False, True, False])
+        self.assertEqual([scrub.mostly_secret(text) for text, _ in SAID],
+                         [False, True, True, True, False, True, False, False, True, False, False])
+        self.assertEqual(scrub.scrub(SAID[7][0])[0], f"PGPASSWORD={scrub.REDACTED} psql -h db.internal app")
         self.assertEqual(scrub.scrub(SAID[0][0])[0],
                          f"The staging DB password is {scrub.REDACTED}, use it for the seed script.")
         self.assertEqual(scrub.scrub(SAID[4][0])[0], f"admin login: root / {scrub.REDACTED}")

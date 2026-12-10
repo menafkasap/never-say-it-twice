@@ -139,6 +139,11 @@ _SECRET_NAME_WORDS = {
     "passcode", "credential", "credentials", "creds", "cred", "apikey", "secretkey", "privatekey",
     "accesskey", "authtoken", "accesstoken", "apitoken", "salt", "signature", "sig", "dsn", "authorization",
 }
+# A secret word with a prefix glued on, as env names often have: PGPASSWORD, GHTOKEN, CLIENTSECRET.
+_GLUED_SECRET = re.compile(r"^[a-z0-9]{2,}?(?:password|passwd|passphrase|passcode|pwd|pw|secret|token|apikey|"
+                           r"secretkey|privatekey|authtoken|accesstoken|apitoken|credentials?|creds)s?$")
+# The shell's own folders: PWD=/app is never a secret.
+_SHELL_NAMES = {"pwd", "oldpwd"}
 _KEY_QUALIFIERS = {
     "api", "access", "secret", "private", "signing", "encryption", "master", "license", "licence", "deploy",
     "ssh", "session", "client", "app", "service", "account", "admin", "root", "webhook", "auth", "jwt", "hmac",
@@ -223,7 +228,9 @@ _SECRET_WORD = re.compile(
     r"(?<![A-Za-z])(?i:pass(?:word|wd|phrase|code)s?|pwd|pw|secrets?|tokens?|credentials?|creds?|"
     r"api[ _-]?keys?|keys?|auth(?:entication|orization)?|logins?|log[ -]?in|sign[ -]?in|pins?|"
     r"(?:2fa|otp|mfa|backup|recovery|verification)[ _-]?codes?|seed[ _-]?phrase|mnemonic|salt|"
-    r"signatures?|dsn)(?![a-z])")
+    r"signatures?|dsn)(?![a-z])"
+    # glued to a prefix, as in env names: PGPASSWORD, GHTOKEN (not OLDPWD, the shell's last folder)
+    r"|(?<![A-Za-z0-9_])(?!OLDPWD\b)[A-Z][A-Z0-9]+?(?:PASSWORD|PASSWD|PASSPHRASE|PWD|PW|SECRET|TOKEN)S?(?![A-Za-z0-9])")
 # Words with digits or symbols that are still not passwords.
 _NOT_PASSWORD_SHAPED = [
     re.compile(r"^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$"),                                   # an email address
@@ -395,10 +402,10 @@ def _password_shaped(word: str) -> bool:
 def _secret_name(name: str) -> bool:
     """Does a name in code or config hold a secret? DB_PASSWORD yes, TOKEN_TTL and max_tokens no."""
     words = [w.lower() for w in _NAME_WORDS.findall(name)]
-    if not words or words[-1] in _NOT_THE_SECRET:
+    if not words or words[-1] in _NOT_THE_SECRET or name.lower() in _SHELL_NAMES:
         return False
     for i, word in enumerate(words):
-        if word in _SECRET_NAME_WORDS:
+        if word in _SECRET_NAME_WORDS or _GLUED_SECRET.match(word):
             return True
         if word in ("key", "keys") and i > 0 and words[i - 1] in _KEY_QUALIFIERS:
             return True

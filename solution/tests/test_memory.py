@@ -6,7 +6,8 @@ import json
 import os
 import unittest
 
-from nsit import memory
+from nsit import memory, sync
+from nsit.ledger import Ledger
 from nsit.instructions import BLOCK_END, BLOCK_START, RULES_MARK
 
 HUMAN_CLAUDE_MD = """# Shop
@@ -175,6 +176,27 @@ class Remember(ProjectCase):
         self.assertEqual(until["review"], "2026-12-24")
         bad = self.remember(text="Freeze the API", where="everywhere", until={"date": "next friday"})
         self.assertFalse(bad.ok)
+
+    def test_a_reason_the_text_already_gives_is_not_repeated(self):
+        out = self.remember(text="Leave the checkout page alone until the `redesign` branch is merged: it rewrites "
+                                 "this page.", why="the redesign branch rewrites this page", where="everywhere")
+        self.assertTrue(out.ok, out.text)
+        self.assertIn("\n- Leave the checkout page alone until the `redesign` branch is merged: it rewrites this page. "
+                      "(Test Person, 2026-12-10)\n", self.read("CLAUDE.md"))
+        out = self.remember(text="Use pnpm, never npm: the lockfile is pnpm's", new=True, where="everywhere",
+                            why="mixing package managers corrupts the lockfile")
+        self.assertTrue(out.ok, out.text)
+        self.assertIn("\n- Use pnpm, never npm: the lockfile is pnpm's. (Test Person, 2026-12-10)\n", self.read("CLAUDE.md"))
+        self.assertIn("why: mixing package managers corrupts the lockfile", memory.recall(self.root, {"query": "pnpm"}).text)
+        self.assertEqual(sync.follow_edits(self.root, Ledger(self.root)), ([], []), "the lines are as written")
+
+        self.write("CLAUDE.md", self.read("CLAUDE.md").replace("it rewrites this page", "it rewrites the whole page"))
+        book = Ledger(self.root)
+        self.assertEqual(sync.follow_edits(self.root, book), (["leave-checkout-page-alone"], []))
+        entry = book.get("leave-checkout-page-alone")
+        self.assertEqual(entry["text"], "Leave the checkout page alone until the `redesign` branch is merged: it "
+                                        "rewrites the whole page")
+        self.assertEqual(entry["why"], "the redesign branch rewrites this page", "the line never showed it")
 
     def test_too_long_is_refused(self):
         out = self.remember(text="x " * 120, where="everywhere")

@@ -253,7 +253,7 @@ A rule is shown at most once per session, and that resets after `/compact` and `
 
 **Catching it.**
 
-- `PostToolUseFailure` on Bash notes the failure in the session scratch. It keeps a scrubbed command signature (`npm test`, without the arguments), the exit code, and the first error line, scrubbed and cut to 120 characters.
+- `PostToolUseFailure` on Bash notes the failure in the session scratch. It keeps a scrubbed command signature (`npm test`, without the arguments), the exit code, and the first error line, scrubbed and cut to 120 characters. The signature skips leading `VAR=value` assignments, so `PGPASSWORD=… psql -h db app` is kept as `psql`, and the value never reaches it.
 - A later command of the same kind may succeed: the same program or script, within the next few commands. Then `PostToolUse` nudges Claude: "`npm test` failed (missing script), then `npm run test:unit` worked. If that's how this project works, keep it as a lesson."
 - When you correct Claude ("no, that's not how it works here…"), the prompt nudge from job 1 fires.
 - The nudge also says what not to keep: typos and flaky network errors.

@@ -48,11 +48,32 @@ def attribution(entry: Entry) -> str:
     return f"{who}, {date}" if who else date
 
 
+# The text gives a reason of its own: "...: it rewrites this page", "... because ...".
+_OWN_REASON = re.compile(
+    r"(?i)\b(?:because|since|so that|otherwise)\b"
+    r"|:\s+(?:it|its|it's|they|they're|this|that|these|those|the|we|our|otherwise|else|or)\b")
+
+
+def shows_why(entry: Entry) -> bool:
+    """Is the why written out in the line? Not when the text already says it or gives a reason of
+    its own: the line would say it twice. The why stays in the ledger either way."""
+    text = str(entry.get("text") or "")
+    why = str(entry.get("why") or "").strip()
+    if not why:
+        return False
+    plain = re.sub(r"`[^`]*`", "x", text)  # a colon inside code says nothing
+    own = _OWN_REASON.search(plain)
+    if own and len(plain[: own.start()].split()) >= 3:
+        return False
+    wanted = textsim.stems(why)
+    return not wanted or len(wanted & textsim.stems(text)) < 0.75 * len(wanted)
+
+
 def render(entry: Entry) -> str:
     """The line as it appears in an instruction file."""
     text = str(entry.get("text") or "").strip().rstrip(".;:")
     why = str(entry.get("why") or "").strip().rstrip(".")
-    line = f"- {text}: {why}." if why else f"- {text}."
+    line = f"- {text}: {why}." if why and shows_why(entry) else f"- {text}."
     line += f" ({attribution(entry)})"
     if entry.get("stage") == "block":
         line += " [enforced]"
