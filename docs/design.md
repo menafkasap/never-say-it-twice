@@ -49,6 +49,19 @@ I checked these against the current docs. Local Claude Code is 2.1.319. The desi
 | Plugin MCP tools are named `mcp__plugin_<plugin>_<server>__<tool>`. Hooks see subagents' tool calls too. | The memory tools. Rules also apply inside subagents. |
 | `userConfig` in `plugin.json` reaches hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`. | Settings such as the block threshold. |
 
+### Confirmed by running it (step 0)
+
+A throwaway probe plugin ran in headless sessions (`claude -p`, with the same flags as `try-plugin`). These results come from those runs:
+
+- A failing Bash command fires `PostToolUseFailure`, with `error: "Exit code 1"`.
+- `CLAUDE_PLUGIN_DATA` is set under `--plugin-dir`, to `~/.claude/plugins/data/<name>-inline`. Hooks and the MCP server both get it, along with `CLAUDE_PROJECT_DIR` and `CLAUDE_PLUGIN_ROOT`.
+- The MCP server starts in the project folder.
+- `UserPromptSubmit` sees a slash command exactly as typed (`/probe:allow pnpm-only`). `UserPromptExpansion` also reports it, with `command_name`, `command_args` and `command_source: "plugin"`.
+- A `PreToolUse` allow for the plugin's own MCP tool works in a non-interactive run. There was no prompt and no denial.
+- Plugin MCP tools are deferred behind tool search by default, so Claude first had to look the tool up with `ToolSearch`. With `"alwaysLoad": true` on the server in `.mcp.json`, Claude called the tool directly. The server's `instructions` reached Claude in both cases.
+- `Stop` gets `last_assistant_message`.
+- Tool names keep the hyphens: `mcp__plugin_<plugin>_<server>__<tool>`.
+
 ## 4. Building blocks
 
 | Piece | What it is |
@@ -69,7 +82,7 @@ The five memory tools:
 Why MCP tools rather than a shell command:
 
 - The arguments arrive as JSON, so there is no quoting to get wrong. A backtick inside a double-quoted shell argument would run as a command.
-- The tool descriptions are always in Claude's context, so they also serve as the standing instruction on when to keep something.
+- The server sets `"alwaysLoad": true`, so the tool descriptions are in Claude's context from the start. The server's `instructions` carry the standing rule on when to keep something.
 
 The runtime is Python 3.9 or later, standard library only, so there is nothing to install:
 
@@ -384,11 +397,7 @@ There is no demo video, so there is no demo script and there are no extensions. 
 
 ## 12. Build order
 
-0. **Confirm on 2.1.319:**
-   - a failing Bash command fires `PostToolUseFailure`;
-   - `CLAUDE_PLUGIN_DATA` is set under `--plugin-dir` (if not, fall back to the temp folder);
-   - the MCP server starts in the project folder;
-   - the prompt hook sees `/never-say-it-twice:allow` as you typed it.
+0. **Confirm on 2.1.319:** done. The results are in section 3, under "Confirmed by running it".
 1. **Core:** the ledger, `scrub`, `remember`, `recall` and `end`, the writers for `CLAUDE.md` and the rules files, the session-start note and the prompt nudge. That covers job 1, most of job 5, and secrets.
 2. **Job 2:** end conditions and the stale scan.
 3. **Job 6:** checks, the ladder and `allow`.
