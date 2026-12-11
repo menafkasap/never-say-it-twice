@@ -735,6 +735,13 @@ def _apply(root: Path, ledger: Optional[Ledger], fixes: List[Finding]) -> bool:
     return changed
 
 
+def findings(root: Path, ledger: Optional[Ledger]) -> List[Finding]:
+    """Every stale anchor, fixing nothing: for the tidy report."""
+    if busy(root):
+        return []
+    return _Scan(root, tracked_files(root), time.monotonic() + BUDGET).run(ledger)
+
+
 def check(root: Path, ledger: Optional[Ledger], told: Iterable[str] = ()) -> Result:
     """Scan, fix what is certain, and return what to tell (leaving out findings already told)."""
     result = Result()

@@ -180,7 +180,7 @@ def _clean(root: Path, args: Any, env: List[str]) -> Tuple[Dict[str, Any], List[
     where, found_where = scrub.scrub_tree(_clean_where(root, args.get("where")), env)
     until, found_until = scrub.scrub_tree(_clean_until(args.get("until")), env)
     try:
-        check = checks.clean(root, args.get("check"))
+        check = checks.clean(root, args.get("check"), at_stop=where.get("at") == "stop")
     except checks.CheckError as err:
         raise Refusal(f"Not kept: {err}") from None
     on, fails = _clean_on(args, kind, env)
@@ -286,20 +286,29 @@ def _used_as_folder(text: str, anchor: str) -> bool:
     return False
 
 
+def named_folder(root: Path, text: str) -> str:
+    """A folder of the project the line names as a folder ("" if none)."""
+    for anchor in sorted(textsim.anchors(text, lower=False)):
+        while anchor.startswith("./"):
+            anchor = anchor[2:]
+        anchor = anchor.rstrip("/")
+        if not anchor or anchor.startswith(("/", "~", ".")) or ".." in anchor.split("/"):
+            continue  # outside the project, or the project root itself
+        if (root / anchor).is_dir() and _used_as_folder(text, anchor):
+            return anchor
+    return ""
+
+
 def _check_scope(root: Path, a: Dict[str, Any]) -> None:
     """A line that names a folder probably belongs to that folder, not to every session."""
     if a["confirm_scope"]:
         return
-    for anchor in sorted(textsim.anchors(a["text"], lower=False)):
-        while anchor.startswith("./"):
-            anchor = anchor[2:]
-        if not anchor or anchor.startswith(("/", "~", ".")) or ".." in anchor.split("/"):
-            continue  # outside the project, or the project root itself
-        if (root / anchor).is_dir() and _used_as_folder(a["text"], anchor):
-            raise Refusal(
-                f"Not kept yet: the line names `{anchor}/`. If it only applies there, call remember again "
-                f'with where.paths ["{anchor}/**"]. If it really applies everywhere, call again with '
-                "confirm_scope: true.")
+    anchor = named_folder(root, a["text"])
+    if anchor:
+        raise Refusal(
+            f"Not kept yet: the line names `{anchor}/`. If it only applies there, call remember again "
+            f'with where.paths ["{anchor}/**"]. If it really applies everywhere, call again with '
+            "confirm_scope: true.")
 
 
 def _check_paths(root: Path, paths: List[str]) -> None:
@@ -369,14 +378,31 @@ def _check_words(root: Path, entry: Entry) -> str:
     ladder = ("an action that breaks it is blocked before it runs" if after == 0 else
               "the first break gets a reminder, and the next attempt is blocked" if after == 1 else
               f"each break gets a reminder; after {after} breaks the next attempt is blocked")
+    where = entry.get("where") or {}
+    moment = _moment_words(where)
     if entry.get("check"):
-        return f"Checked: {checks.describe(entry['check'])}; {ladder}."
-    compiled = checks.compile_text(root, str(entry.get("text") or ""), (entry.get("where") or {}).get("paths") or [],
-                                   bool(entry.get("until")))
+        return f"{moment}Checked: {checks.describe(entry['check'])}; {ladder}."
+    compiled = checks.compile_text(root, str(entry.get("text") or ""), where.get("paths") or [],
+                                   bool(entry.get("until")), where.get("at") == "stop")
     if compiled:
-        return f"Checked, from its words: {checks.describe(compiled)}; {ladder}."
+        return f"{moment}Checked, from its words: {checks.describe(compiled)}; {ladder}."
+    if moment:
+        return moment.strip()
     return ("No check: nothing an action does shows a break, so it stays a reminder. If one can (a path, a "
             "command, text an edit adds), call remember again with replaces and a check.")
+
+
+def _moment_words(where: Dict[str, Any]) -> str:
+    """How a rule kept for a task, a command or the end of a turn is shown, in a sentence (or "")."""
+    parts = []
+    if where.get("tasks"):
+        parts.append("with a prompt that names " + " or ".join(f"\"{t}\"" for t in where["tasks"]))
+    if where.get("before"):
+        parts.append("at the first command matching " + " or ".join(f"`{b}`" for b in where["before"])
+                     + ", which is held once as a checkpoint")
+    if where.get("at") == "stop":
+        parts.append("before Claude finishes a turn that changed files")
+    return ("Shown once per session: " + "; ".join(parts) + ". ") if parts else ""
 
 
 def _remember(root: Path, args: Any) -> Outcome:
@@ -659,15 +685,16 @@ def _broken(root: Path, args: Dict[str, Any]) -> Outcome:
         raise Refusal("Say which rule was broken: its id, FILE:LINE, or its text.")
     env = sorted(scrub.env_values(root))
     what = scrub.scrub(_one_line(args.get("what")), env)[0][:120]
-    try:
-        check = checks.clean(root, args.get("check"))
-    except checks.CheckError as err:
-        raise Refusal(f"Not recorded: {err}") from None
     ledger = Ledger(root)
     target = _resolve(root, ledger, ref)
     if target is None:
         raise Refusal(f"Can't find {ref!r}. Pass an id, FILE:LINE, or the line's text; recall lists what is kept.")
     entry = target.entry
+    try:
+        check = checks.clean(root, args.get("check"),
+                             at_stop=((entry or {}).get("where") or {}).get("at") == "stop")
+    except checks.CheckError as err:
+        raise Refusal(f"Not recorded: {err}") from None
     if entry is None:
         assert target.line is not None
         entry = checks.adopt(root, ledger, target.line)

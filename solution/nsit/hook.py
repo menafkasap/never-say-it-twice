@@ -15,7 +15,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import audit, checks, ends, failures, gate, instructions, memory, scratch, scrub, shell, stale, sync, textsim
+from . import (audit, checks, ends, failures, gate, instructions, memory, moments, scratch, scrub, shell, stale, sync,
+               textsim, tidy)
 from .ledger import Entry, Ledger, LedgerError
 from .lock import project_lock
 from .project import LEDGER_REL, RULES_REL, busy, data_dir, find_root, git, project_path
@@ -142,6 +143,9 @@ def session_start(data: Dict[str, Any]) -> Output:
         notes.append(f"{finding.file}:{finding.lineno} may hold a secret ({', '.join(finding.kinds)}) and is "
                      "shared through git. Tell the user, and offer to remove it.")
 
+    lint = tidy.lint(root, ledger) if ledger is not None else ""
+    if lint:
+        notes.append(lint)
     summary = _summary(root, ledger)
     if summary:
         notes.insert(0, summary)
@@ -164,7 +168,7 @@ def _summary(root: Path, ledger: Optional[Ledger]) -> str:
     if in_rules:
         parts.append(f"{in_rules} in .claude/rules (shown with their files)")
     if elsewhere:
-        parts.append(f"{elsewhere} for tasks, commands or moments")
+        parts.append(f"{elsewhere} for tasks, commands or moments, shown when theirs comes")
     after = max(1, checks.block_after())
     enforced = [str(e.get("id")) for e in active + hand if len(e.get("breaks") or []) >= after]
     blocks = (f" {len(enforced)} rule(s) are enforced, because they were broken before "
@@ -182,21 +186,43 @@ def user_prompt_submit(data: Dict[str, Any]) -> Output:
     allow = re.match(r"\s*" + re.escape(ALLOW_COMMAND) + r"(?![\w-])(.*)", prompt, re.S)
     if allow:
         return _allow(data, allow.group(1))
-    notes, notices = _end_rules_now(_root(data))
+    root = _root(data)
+    notes, notices = _end_rules_now(root)
     nudge = ""
     if not prompt.lstrip().startswith("/"):
+        sid = str(data.get("session_id") or "")
         found = gate.signals(prompt)
+        tasks = _task_rules(root, prompt, sid)
+        if tasks:
+            notes.append(tasks)
         if gate.fires(found):
-            sid = str(data.get("session_id") or "")
-            state = scratch.load(sid)
-            state["last_signals"] = {"prompt_id": data.get("prompt_id"), "signals": found,
-                                     "strong": gate.strong(found)}
-            scratch.save(sid, state)
+            with project_lock(root):
+                state = scratch.load(sid)
+                state["last_signals"] = {"prompt_id": data.get("prompt_id"), "signals": found,
+                                         "strong": gate.strong(found)}
+                scratch.save(sid, state)
             nudge = gate.NUDGE
     if not notes and not nudge:
         return None
     text = " ".join(part for part in (("never-say-it-twice: " + " ".join(notes)) if notes else "", nudge) if part)
     return _context("UserPromptSubmit", text, _notice(notices))
+
+
+def _task_rules(root: Path, prompt: str, sid: str) -> str:
+    """Job 3: the task rules this prompt names, once per session."""
+    try:
+        ledger = Ledger(root)
+    except LedgerError:
+        return ""
+    if not moments.task_entries(ledger):
+        return ""
+    with project_lock(root):
+        state = scratch.load(sid)
+        note, keys = moments.for_task(ledger, prompt, state)
+        if keys:
+            moments.mark_shown(state, keys)
+            scratch.save(sid, state)
+    return note
 
 
 def _allow(data: Dict[str, Any], args: str) -> Output:
@@ -311,6 +337,7 @@ def pre_tool_use(data: Dict[str, Any]) -> Output:
     tin = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
     root = _root(data)
     if tool.startswith(MEMORY_TOOLS):
+        _memory_used(data, root)
         return _memory_tool(root, tool[len(MEMORY_TOOLS):], tin)
     cwd = str(data.get("cwd") or "") or None
     if tool in FILE_TOOLS:
@@ -385,7 +412,9 @@ def _enforce(data: Dict[str, Any], root: Path, tool: str, tin: Dict[str, Any], c
     except LedgerError:
         return None
     rules = checks.collect(root, ledger)
-    if not rules:
+    before = moments.before_entries(ledger)
+    timed = moments.needs_edit_times(rules, ledger)
+    if not rules and not before and not timed:
         return None
     sid = str(data.get("session_id") or "")
     state = scratch.load(sid)
@@ -403,14 +432,22 @@ def _enforce(data: Dict[str, Any], root: Path, tool: str, tin: Dict[str, Any], c
         hits = [h for h in hits if h.rule.key not in ended]
     if blocking:
         _give_ids(root, blocking)
+        _mark_shown(root, sid, [h.rule.key for h in blocking])
         return _decision("deny", checks.deny_reason(root, blocking))
+    held = moments.held(root, before, rules, action, state)
+    held_keys = {str(e.get("id")) for e, _, _ in held}
+    unseen = [h for h in moments.unseen_hits(hits, state) if h.rule.key not in held_keys]
+    if unseen or held:  # job 3: a rule Claude hasn't seen is shown at its moment, not counted as broken
+        _mark_shown(root, sid, [h.rule.key for h in unseen] + [str(e.get("id")) for e, _, _ in held])
+        return _decision("deny", moments.checkpoint_reason(held, unseen))
     ran = checks.gates_ran(rules, action)
-    edited = action.changes_files and checks.has_ran_gates(rules)
+    edited = action.changes_files and timed
     if hits or ran or edited:
         with project_lock(root):
             state = scratch.load(sid)
             if edited:
                 state["edited"] = time.time()
+                state["edited_in"] = str(data.get("prompt_id") or "")
             if hits or ran:
                 pending = {k: v for k, v in (state.get("pending") or {}).items()
                            if isinstance(v, dict) and time.time() - float(v.get("at") or 0) < 3600}
@@ -424,6 +461,13 @@ def _enforce(data: Dict[str, Any], root: Path, tool: str, tin: Dict[str, Any], c
     if notes:
         return _context("PreToolUse", "never-say-it-twice: " + " ".join(notes))
     return None
+
+
+def _mark_shown(root: Path, sid: str, keys: List[str]) -> None:
+    with project_lock(root):
+        state = scratch.load(sid)
+        moments.mark_shown(state, keys)
+        scratch.save(sid, state)
 
 
 def _end_rules_before_blocking(root: Path) -> Tuple[List[str], List[str]]:
@@ -542,6 +586,17 @@ def _touches_enforced(root: Path, rel: str, tool: str, tin: Dict[str, Any]) -> O
             if old and (old in raw or raw in old) and kept not in textsim.normalize(str(edit.get("new_string") or "")):
                 return _ask(entry, "change")
     return None
+
+
+def _memory_used(data: Dict[str, Any], root: Path) -> None:
+    """Note that a memory tool ran for this prompt, so the Stop net knows it was dealt with."""
+    sid, prompt_id = str(data.get("session_id") or ""), str(data.get("prompt_id") or "")
+    if not prompt_id or (scratch.load(sid).get("last_signals") or {}).get("prompt_id") != prompt_id:
+        return
+    with project_lock(root):
+        state = scratch.load(sid)
+        state["kept_in"] = prompt_id
+        scratch.save(sid, state)
 
 
 def _memory_tool(root: Path, name: str, tin: Dict[str, Any]) -> Dict[str, Any]:
@@ -667,6 +722,36 @@ def _after_bash(data: Dict[str, Any]) -> Tuple[List[str], List[str]]:
 
 # ---------------------------------------------------------------- SessionEnd
 
+# ---------------------------------------------------------------- Stop
+
+def stop(data: Dict[str, Any]) -> Output:
+    """Before Claude finishes a turn: rules for the end of a turn, and the capture net of job 1. Sends
+    Claude back once; never again while it is already continuing because of a Stop hook."""
+    if data.get("stop_hook_active"):
+        return None
+    sid, prompt_id = str(data.get("session_id") or ""), str(data.get("prompt_id") or "")
+    state = scratch.load(sid)
+    if not state.get("edited") and not (state.get("last_signals") or {}).get("strong"):
+        return None
+    root = _root(data)
+    try:
+        ledger: Optional[Ledger] = Ledger(root)
+    except LedgerError:
+        ledger = None
+    rules = checks.collect(root, ledger) if ledger is not None else []
+    with project_lock(root):
+        state = scratch.load(sid)
+        reasons, keys = moments.at_stop(root, ledger, rules, state, prompt_id)
+        moments.mark_shown(state, keys)
+        net = moments.capture_net(state, prompt_id)
+        scratch.save(sid, state)
+    if net:
+        reasons.append(net)
+    if not reasons:
+        return None
+    return {"decision": "block", "reason": "never-say-it-twice: " + " ".join(reasons)}
+
+
 def session_end(data: Dict[str, Any]) -> Output:
     sid = str(data.get("session_id") or "")
     state = scratch.load(sid)
@@ -684,5 +769,6 @@ HANDLERS: Dict[str, Callable[[Dict[str, Any]], Output]] = {
     "PreToolUse": pre_tool_use,
     "PostToolUse": post_tool_use,
     "PostToolUseFailure": post_tool_use_failure,
+    "Stop": stop,
     "SessionEnd": session_end,
 }

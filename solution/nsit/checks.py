@@ -89,8 +89,9 @@ def _list(value: Any) -> List[Any]:
     return [value] if isinstance(value, str) else (list(value) if isinstance(value, list) else [value])
 
 
-def clean(root: Path, raw: Any) -> Optional[Dict[str, Any]]:
-    """A check Claude gave, made safe to keep; None when there is none. Raises CheckError."""
+def clean(root: Path, raw: Any, at_stop: bool = False) -> Optional[Dict[str, Any]]:
+    """A check Claude gave, made safe to keep; None when there is none. Raises CheckError. A rule for
+    the end of a turn (where.at stop) may have a gate without before: the end of the turn is its moment."""
     if raw in (None, "", {}):
         return None
     if not isinstance(raw, dict):
@@ -115,7 +116,7 @@ def clean(root: Path, raw: Any) -> Optional[Dict[str, Any]]:
     if gate not in (None, {}):
         if not isinstance(gate, dict):
             raise CheckError("check.gate must be an object with before, and ran or changed.")
-        kept = {"before": _regex(gate.get("before"), "gate.before")}
+        kept = {} if at_stop and not gate.get("before") else {"before": _regex(gate.get("before"), "gate.before")}
         if gate.get("ran"):
             kept["ran"] = _regex(gate["ran"], "gate.ran", ("",))
         if gate.get("changed"):
@@ -144,7 +145,7 @@ def _usable(check: Any) -> Optional[Dict[str, Any]]:
                 re.compile(str(pattern))
     except re.error:
         return None
-    if gate and not gate.get("before"):
+    if gate and not (gate.get("ran") or gate.get("changed")):
         return None
     return check if (deny or gate) else None
 
@@ -163,10 +164,11 @@ def describe(check: Dict[str, Any]) -> str:
     if deny.get("commands"):
         parts.append("no commands matching " + ", ".join(f"`{c}`" for c in deny["commands"]))
     gate = check.get("gate") or {}
+    moment = f"before `{gate['before']}`" if gate.get("before") else "before Claude finishes a turn that changed files"
     if gate.get("ran"):
-        parts.append(f"before `{gate['before']}`, `{gate['ran']}` must run after the last edit")
+        parts.append(f"{moment}, `{gate['ran']}` must run after the last edit")
     elif gate.get("changed"):
-        parts.append(f"before `{gate['before']}`, a file matching `{gate['changed']}` must change")
+        parts.append(f"{moment}, a file matching `{gate['changed']}` must change")
     return "; ".join(parts)
 
 
@@ -381,6 +383,21 @@ def _from_instead(root: Path, text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _from_stop(text: str) -> Optional[Dict[str, Any]]:
+    """"Run `pytest` before you finish", kept for the end of a turn: the first command it names."""
+    for match in re.finditer(r"`([^`]+)`", text):
+        span = match.group(1)
+        if re.search(r"(?i)\b(?:never|don['’]?t|do\s+not|not|no|without)\s+(?:run(?:ning)?|use|using|call(?:ing)?|"
+                     r"do(?:ing)?)?\s*$", text[:match.start()]):
+            continue  # "never run `npm publish` ...": a command to leave alone, not one to run
+        words = _command_words(span)
+        if words:
+            return {"gate": {"ran": command_regex(words)},
+                    "says": f"`{span}` must run before Claude finishes a turn that changed files, after the last edit",
+                    "instead": f"run `{span}`"}
+    return None
+
+
 def _from_gate(text: str) -> Optional[Dict[str, Any]]:
     """"Run `pnpm lint` before committing", "Before you push, run `make test`"."""
     for pattern in _GATES:
@@ -462,8 +479,12 @@ def _from_hands_off(root: Path, text: str, scope: Sequence[str]) -> Optional[Dic
     return None
 
 
-def compile_text(root: Path, text: str, scope: Sequence[str] = (), has_until: bool = False) -> Optional[Dict[str, Any]]:
-    """The check a rule's words say, for a few plain shapes; None for anything less plain."""
+def compile_text(root: Path, text: str, scope: Sequence[str] = (), has_until: bool = False,
+                 at_stop: bool = False) -> Optional[Dict[str, Any]]:
+    """The check a rule's words say, for a few plain shapes; None for anything less plain. A rule for
+    the end of a turn that names a command needs that command run before Claude finishes."""
+    if at_stop:
+        return _from_stop(text)
     if not text or not _TRIGGER.search(text):
         return None
     if has_until:  # the ledger ends the rule itself, so "until ..." is no condition here
@@ -518,7 +539,8 @@ def collect(root: Path, ledger: Optional[Ledger]) -> List[Rule]:
                 claimed.add((line.file, line.lineno))
         check, compiled = _usable(entry.get("check")), False
         if check is None and not entry.get("check_off") and entry.get("kind") != "lesson":  # a lesson isn't a rule
-            check, compiled = compile_text(root, text, scope, bool(entry.get("until"))), True
+            check, compiled = compile_text(root, text, scope, bool(entry.get("until")),
+                                           (entry.get("where") or {}).get("at") == "stop"), True
         if check:
             rules.append(Rule(str(entry.get("id")), text, str(entry.get("why") or ""), check, compiled, entry,
                               "" if home == "ledger" else home, scope))

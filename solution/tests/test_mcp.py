@@ -34,7 +34,7 @@ class Server(ProjectCase):
         self.assertIn("tools", init["capabilities"])
         self.assertIn("`remember`", init["instructions"])
         tools = replies[1]["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["remember", "recall", "end", "broken"])
+        self.assertEqual([t["name"] for t in tools], ["remember", "recall", "end", "broken", "tidy_report"])
         self.assertEqual(tools[0]["inputSchema"]["required"], ["text", "kind", "where"])
         self.assertEqual(replies[2]["result"], {})
         self.assertEqual(replies[3]["error"]["code"], -32601)

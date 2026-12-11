@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable, Set
+from functools import lru_cache
+from typing import FrozenSet, Iterable
 
 _STOP = set("""
 a an the to of in on for and or but is are was were be been being it its this that these those
@@ -55,14 +56,15 @@ def _stem(word: str) -> str:
     return word
 
 
-def stems(text: str, code: bool = True) -> Set[str]:
+@lru_cache(maxsize=4096)  # comparing every pair of lines asks for the same line's words again and again
+def stems(text: str, code: bool = True) -> FrozenSet[str]:
     """Content words, roughly stemmed, without stop words and negations.
 
     With code=False, words inside backticks are left out: they are compared as anchors."""
     if not code:
         text = _BACKTICK.sub(" ", text)
     plain = _NEGATION.sub(" ", text.lower().replace("’", "'"))
-    return {_stem(w) for w in _WORD.findall(plain) if len(w) > 1 and w not in _STOP and w not in _WEAK}
+    return frozenset(_stem(w) for w in _WORD.findall(plain) if len(w) > 1 and w not in _STOP and w not in _WEAK)
 
 
 def _clean_anchor(token: str, lower: bool) -> str:
@@ -75,11 +77,12 @@ def _clean_anchor(token: str, lower: bool) -> str:
     return token
 
 
-def anchors(text: str, lower: bool = True) -> Set[str]:
+@lru_cache(maxsize=4096)
+def anchors(text: str, lower: bool = True) -> FrozenSet[str]:
     """Things a line points at: backticked spans, paths and file names (lowercased for comparing)."""
     found = {_clean_anchor(m.group(1), lower) for m in _BACKTICK.finditer(text)}
     found |= {_clean_anchor(m.group(0), lower) for m in _PATHLIKE.finditer(_BACKTICK.sub(" ", text))}
-    return {a for a in found if a}
+    return frozenset(a for a in found if a)
 
 
 def similarity(a: str, b: str, code: bool = True) -> float:

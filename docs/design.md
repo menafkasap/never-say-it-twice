@@ -237,15 +237,18 @@ What happens with a stale line:
 |---|---|---|---|
 | Everywhere | "dates in UTC" | `CLAUDE.md` | Every session. |
 | Folder or files | "in `src/legacy/` use callbacks, not async/await" | `.claude/rules/src-legacy.md` with `paths: src/legacy/**` | When Claude reads or edits a file there, loaded by Claude Code. |
-| Task | "migrations: never edit an old one, add a new one" | The ledger, with the triggers *migration, migrate, schema, alembic*. If it also has paths, it gets a rules file too. | When your prompt matches a trigger (`UserPromptSubmit`), or through its path. |
-| Before a command | "before committing, run `pnpm lint`" | The ledger, with `before: ^git commit` and `requires: { ran: ^pnpm lint }`. | At a `PreToolUse` checkpoint (see below). |
-| Before finishing | "don't say done until the tests pass" | The ledger, with `at: stop` and `requires: { ran: test }`. | `Stop` sends Claude back once if files changed since the last test run. |
+| Task | "migrations: never edit an old one, add a new one" | The ledger, with the task words *migration, schema, alembic*. If it also has paths, it gets a rules file too. | With a prompt that names one of its words in any form ("migration" also matches "migrating"), by `UserPromptSubmit`; or through its path. |
+| Before a command | "before committing, run `pnpm lint`" | The ledger, with `before: ^git commit`. Its words give the gate: `pnpm lint` must have run since the last edit. | At a `PreToolUse` checkpoint (see below). |
+| Before finishing | "don't say done until `npm test` passes" | The ledger, with `at: stop`. The command its words name, or `check.gate.ran` without `before`, is what must run. | `Stop` sends Claude back once, after a turn that changed files, if that command hasn't run since the last edit. A rule that names no command is shown at the end of the first turn that changed files. |
 
 How the checkpoint works:
 
-- The commit is held, with the rule attached, until lint has run since the last edit.
-- A checkpoint without a `requires` holds the command once per session.
-- The checkpoint is a deny because `PreToolUse` context only arrives after the command has run. Its wording says it is a checkpoint, not a broken rule.
+- The first matching command of the session is held, with the rule attached. This is a checkpoint, not a break: the rule lives in the ledger, so Claude couldn't have known it.
+- A rule with a gate holds the command only while the gate isn't met. A commit right after lint goes through untouched.
+- After the checkpoint, Claude has seen the rule. A later commit without lint counts as a break, and job 6's ladder takes over.
+- A rule with no requirement holds its command once per session.
+- The same goes for a task rule with a check that Claude hasn't been shown, because no prompt named its task. The first action that would break it is held with the rule, and is not counted.
+- The checkpoint is a deny because `PreToolUse` context only arrives after the command has run. Its wording says it is a checkpoint, not a broken rule, and gives the rule in its own words.
 
 A rule is shown at most once per session, and that resets after `/compact` and `/clear`. Nothing scoped is kept in `CLAUDE.md`, so a scoped rule stays out of every other folder, task and moment.
 
@@ -295,7 +298,7 @@ A lesson that applies everywhere goes under "How this project really works" in `
 
 **Over time.**
 
-- At session start a lint looks for duplicates across files, lines that point at nothing (job 2), folder-specific lines sitting in `CLAUDE.md`, and a plugin block over budget. It reports to Claude in one line.
+- At session start a lint looks for lines said twice across files, pairs that may disagree, folder-specific lines sitting in `CLAUDE.md`, and files over budget. It reports to Claude in one line, and tells Claude not to bring it up unprompted. Lines that point at nothing are reported by job 2's scan.
 - `/never-say-it-twice:tidy` runs `tidy_report`. Claude then proposes one cleanup diff for you to accept.
 - If you edit one of the plugin's lines by hand, the ledger matches it again by its text. If you delete one, it counts as ended.
 
@@ -380,12 +383,12 @@ A match becomes `[secret removed]`. If an item is mostly secret, the plugin refu
 
 | Event | Matcher | Does | Output |
 |---|---|---|---|
-| `SessionStart` | all | Checks end conditions and review dates, scans for stale anchors, runs the lint, follows hand edits, prunes old scratch files. | A short note: what ended, what's stale, how to keep things. |
+| `SessionStart` | all | Checks end conditions and review dates, scans for stale anchors, runs the lint, follows hand edits, prunes old scratch files. After `/compact` or `/clear`, forgets which rules were shown. | A short note: what ended, what's stale, how to keep things. |
 | `UserPromptSubmit` | (none) | Checks for signal words, task-rule triggers, `/never-say-it-twice:allow`, end conditions. | A nudge, the matching task rules, "rule ended". |
-| `PreToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit`, plus the memory tools | Approves the plugin's own memory tools, but asks you before an enforced rule is ended, replaced or edited. Denies an action that breaks an enforced rule, a secret going into a kept file, and direct edits to the ledger or the session scratch. Notes a first break, and edits and commands that a gate waits for. Holds a command a lesson says can't work here (a missing script or make target), while that is still so. | An allow or ask for the memory tools, a deny with a reason, or nothing. |
+| `PreToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit`, plus the memory tools | Holds the first command a moment rule comes before, and the first action that would break a task rule Claude hasn't been shown, as a checkpoint that shows the rule. Approves the plugin's own memory tools, but asks you before an enforced rule is ended, replaced or edited. Denies an action that breaks an enforced rule, a secret going into a kept file, and direct edits to the ledger or the session scratch. Notes a first break, and edits and commands that a gate waits for. Holds a command a lesson says can't work here (a missing script or make target), while that is still so. | An allow or ask for the memory tools, a deny with a reason, or nothing. |
 | `PostToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit` | Counts a break noted before the tool ran, and tells Claude. Marks the commands a gate waits for. Re-checks after git commands and file moves. Nudges Claude to keep a lesson when a different command does the job of one that just failed. | `additionalContext` |
 | `PostToolUseFailure` | The same | Counts a break by a failed Bash command. Notes the failure in the scratch, and attaches a kept lesson about it. | `additionalContext` |
-| `Stop` | (none) | The capture safety net, `at: stop` rules, writing counters to the ledger. | One block, or nothing. |
+| `Stop` | (none) | The capture safety net, and `at: stop` rules after a turn that changed files. Never twice in a row: `stop_hook_active` lets the turn end. | One block, or nothing. |
 | `SessionEnd` | (none) | Deletes the session scratch, well within its 1.5 s budget. | Nothing. |
 
 Each hook is one Python process of about 40 ms that reads one small JSON file. It runs git only when a rule needs it.

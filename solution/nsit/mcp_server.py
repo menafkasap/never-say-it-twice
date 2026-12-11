@@ -10,7 +10,7 @@ import json
 import sys
 from typing import Any, Callable, Dict, Optional
 
-from . import __version__, memory, scrub
+from . import __version__, memory, scrub, tidy
 from .project import find_root
 
 INSTRUCTIONS = """\
@@ -43,8 +43,9 @@ _WHERE = {
     "type": "object",
     "description": ("Where it applies. Use everywhere: true for the whole project; paths for some files or folders "
                     "(globs from the project root, like src/legacy/** or **/*.sql); tasks for words that mark a "
-                    "kind of task (like migration, schema); before for regexes of Bash commands it comes before "
-                    "(like ^git commit); at: \"stop\" for before you finish a turn."),
+                    "kind of task (like migration, schema), shown with a prompt that names one; before for regexes "
+                    "of Bash commands it comes before (like ^git commit), shown by holding the first matching "
+                    "command once; at: \"stop\" for before you finish a turn that changed files."),
     "properties": {
         "everywhere": {"type": "boolean"},
         "paths": {"type": "array", "items": {"type": "string"}},
@@ -61,7 +62,8 @@ _CHECK = {
                     "deny.commands: regexes no Bash command may match (like ^npm (i|install)\\b). deny.text: a regex "
                     "no edit may add (like console\\.log\\(), only in deny.paths if given, else in where.paths. "
                     "gate: before a command matching before (like ^git commit\\b), a command matching ran must have "
-                    "run since the last edit, or a file matching changed must have changed. instead: what to do "
+                    "run since the last edit, or a file matching changed must have changed; with where.at stop, "
+                    "leave before out (like {\"gate\": {\"ran\": \"pytest\"}}). instead: what to do "
                     "instead, in a few words. Leave it out when no action shows a break (wording, naming, design)."),
     "properties": {
         "deny": {"type": "object", "properties": {
@@ -192,6 +194,14 @@ TOOLS = [
             "required": ["ref", "what"],
         },
     },
+    {
+        "name": "tidy_report",
+        "description": (
+            "What could be cleaner in the project's instructions: lines said twice, pairs that may disagree, "
+            "lines in CLAUDE.md that name one folder, lines that point at nothing, files over budget. Changes "
+            "nothing. Use it for /never-say-it-twice:tidy, or when the user asks to clean up the instructions."),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 _CALLS: Dict[str, Callable[..., memory.Outcome]] = {
@@ -199,6 +209,7 @@ _CALLS: Dict[str, Callable[..., memory.Outcome]] = {
     "recall": memory.recall,
     "end": memory.end,
     "broken": memory.broken,
+    "tidy_report": tidy.tidy_report,
 }
 
 
