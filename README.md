@@ -30,7 +30,7 @@ claude plugin install never-say-it-twice --marketplace menafkasap/never-say-it-t
 
 Then start a new session, so its hooks and memory tools load.
 
-**One setting.** `block_after` (0 to 10, default 1) is how many times a kept rule may be broken, each time with a reminder, before the next attempt is blocked. With 0, a rule with a check blocks from the first attempt. Set it when you install, with `--config block_after=0`, or later in the plugin's settings.
+**One setting.** `block_after` (0 to 10, default 1) is how many times a kept rule may be broken, each time with a reminder, before the next attempt is blocked. With 0, a rule with a check blocks from the first attempt. Left unset, it is 1. Set it when you install, with `--config block_after=0`, or later with `/plugin configure never-say-it-twice@never-say-it-twice`.
 
 **To try it without installing**, clone this repo and run `./try-plugin ~/some-project`. Claude then starts in that project with only this plugin, and none of your own setup.
 
