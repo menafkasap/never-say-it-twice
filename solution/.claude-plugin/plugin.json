@@ -1,10 +1,20 @@
 {
   "name": "never-say-it-twice",
   "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge.",
+  "description": "A project memory for Claude: keeps what you agree in passing, with who, when and why, shows each rule only where it applies, ends it when its condition is met, learns from failed commands, keeps CLAUDE.md clean, and blocks a rule that keeps being broken.",
   "author": {
     "name": "Menaf Kasap"
   },
+  "homepage": "https://github.com/menafkasap/never-say-it-twice",
+  "repository": "https://github.com/menafkasap/never-say-it-twice",
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "claude-md",
+    "rules",
+    "hooks",
+    "instructions"
+  ],
   "userConfig": {
     "block_after": {
       "type": "number",

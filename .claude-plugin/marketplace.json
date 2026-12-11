@@ -1,11 +1,14 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "menafkasap" },
+  "owner": {
+    "name": "menafkasap"
+  },
+  "description": "never-say-it-twice: a project memory plugin for Claude Code.",
   "plugins": [
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "A project memory for Claude: keeps what you agree in passing, with who, when and why, shows each rule only where it applies, ends it when its condition is met, learns from failed commands, keeps CLAUDE.md clean, and blocks a rule that keeps being broken."
     }
   ]
 }

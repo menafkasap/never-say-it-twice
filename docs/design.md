@@ -69,7 +69,7 @@ A throwaway probe plugin ran in headless sessions (`claude -p`, with the same fl
 | `hooks/hooks.json` → `nsit/hook.py` | One Python entry point for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`. |
 | MCP server `memory` → `nsit/mcp_server.py` | Five tools for Claude (listed after this table). |
 | Skills | `/never-say-it-twice:memory` shows what is kept and where. `:tidy` cleans up the instruction files. `:allow <id>` lifts a block for this session, and only you can use it. |
-| `bin/nsit` | A CLI for you and the tests: `status`, `check`, `audit`. |
+| `bin/nsit` | A CLI for you and the tests: `status` and `audit`. |
 
 The five memory tools:
 
