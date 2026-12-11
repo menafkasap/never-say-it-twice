@@ -52,6 +52,12 @@ _SAYS_NOT_BEFORE = re.compile(r"\b(?:not|never|no|no longer|instead of|rather th
                               r"stop\w*)\b[^`]*$", re.I)
 _SAYS_NOT_AFTER = re.compile(r"^\s*(?:is|are|was|were|has been|have been)?\s*(?:banned|deprecated|removed|gone|"
                              r"forbidden|not allowed|no longer)\b", re.I)
+# A line that says a command can't work here: "`npm test` fails", "there is no `make test`", "not `npm start`".
+_CMD_NOT_BEFORE = re.compile(r"\b(?:not|never|no|no longer|instead of|rather than|avoid|don't|do not|without)\b[^`]*$",
+                             re.I)
+_CMD_FAILS_AFTER = re.compile(r"^\s*,?\s*(?:which\s+|that\s+|always\s+|still\s+)?(?:fails|failed|errors|breaks|"
+                              r"is broken|doesn't work|does not work|won't work|will not work|can't work|cannot work|"
+                              r"is missing|isn't there|doesn't exist|does not exist|has no|have no)\b", re.I)
 _MANIFESTS = (":(glob)**/package.json", ":(glob)**/requirements*.txt", ":(glob)**/pyproject.toml",
               ":(glob)**/Pipfile", ":(glob)**/Gemfile", ":(glob)**/go.mod", ":(glob)**/Cargo.toml")
 _NOT_CODE = (":(exclude,glob)**/*.md", ":(exclude,glob)**/*.mdx", ":(exclude,glob).claude/**")
@@ -203,6 +209,19 @@ def _prose(raw: str) -> Tuple[List[Tuple[str, bool]], List[str]]:
     words.extend((m.group(1), False) for m in _BARE_PATH.finditer(rest))
     commands.extend(m.group(0) for m in _RUNNER.finditer(rest) if m.group(2))  # bare text: only "npm run x"
     return words, commands
+
+
+def _says_it_fails(raw: str, command: str, entry: Optional[Entry] = None) -> bool:
+    """Does the line say this command can't work here? A lesson about a missing script names that
+    script on purpose: that is what it is about, not a sign the line went stale."""
+    if entry is not None and entry.get("kind") == "lesson" and str(entry.get("on") or "").strip() == command.strip():
+        return True
+    at, size = raw.find(f"`{command}`"), len(command) + 2
+    if at < 0:
+        at, size = raw.find(command), len(command)
+    if at < 0:
+        return False
+    return bool(_CMD_NOT_BEFORE.search(raw[max(0, at - 40):at]) or _CMD_FAILS_AFTER.match(raw[at + size:]))
 
 
 def _is_file_name(name: str) -> bool:
@@ -549,6 +568,7 @@ class _Scan:
             lines = instructions.read_lines(self.root / file)
             nested = file.rsplit("/", 1)[0] if "/" in file and not file.startswith(".claude/") else ""
             start = 0
+            owners = _owners(self.root, ledger, file)
             if file.startswith(RULES_REL + "/"):
                 patterns, start = instructions.frontmatter_paths(lines)
                 for pattern in patterns or []:
@@ -562,7 +582,8 @@ class _Scan:
                 words, commands = _prose(raw)
                 names.extend((file, lineno, raw, word, "") for word in _names(raw))
                 for command in commands:
-                    self.command(file, lineno, raw, command, nested)
+                    if not _says_it_fails(raw, command, owners.get(lineno)):
+                        self.command(file, lineno, raw, command, nested)
                 for word, in_span in words:
                     path = clean_path(word, in_span)
                     if path:
@@ -577,7 +598,8 @@ class _Scan:
             words, commands = _prose(text)
             names.extend(("ledger", 0, text, word, str(entry.get("id"))) for word in _names(text))
             for command in commands:
-                self.command("ledger", 0, text, command, "", str(entry.get("id")))
+                if not _says_it_fails(text, command, entry):
+                    self.command("ledger", 0, text, command, "", str(entry.get("id")))
             for word, in_span in words:
                 path = clean_path(word, in_span)
                 if path:

@@ -106,10 +106,10 @@ solution/
 |---|---|---|---|
 | `CLAUDE.md`, between the plugin's markers | Rules, decisions and lessons that apply everywhere. One line each, with why, who and date. | Yes, every session, loaded by Claude Code. | Yes |
 | `.claude/rules/<scope>.md` | Rules for one folder or kind of file, under `paths:`. | Only when Claude touches a matching file. | Yes |
-| `.claude/never-say-it-twice/ledger.json` | The bookkeeping for every kept line: who, when, why, scope, end, check, breaks and history. Also the text of task and moment rules, ended and replaced lines, and failure counts. | No. The hooks read it. | Yes, as shared team memory |
-| `${CLAUDE_PLUGIN_DATA}/sessions/<session>.json` | This session's scratch: rules already shown, failures seen, checkpoints passed, blocks you lifted, and short hashes of files from before a break, so that undoing it is allowed. | No | No. It is outside the repo and deleted at session end. |
+| `.claude/never-say-it-twice/ledger.json` | The bookkeeping for every kept line: who, when, why, scope, end, check, breaks and history. Also the text of task and moment rules, ended and replaced lines, and a lesson's command and how it fails. | No. The hooks read it. | Yes, as shared team memory |
+| `${CLAUDE_PLUGIN_DATA}/sessions/<session>.json` | This session's scratch: rules already shown, the last few failures (signature, kind and one scrubbed error line), checkpoints passed, blocks you lifted, and short hashes of files from before a break, so that undoing it is allowed. | No | No. It is outside the repo and deleted at session end. |
 
-The plugin writes nothing else. It never stores prompts, transcripts, command output or `.env` values.
+The plugin writes nothing else. It never stores prompts, transcripts or `.env` values. Of a failed command's output it keeps one scrubbed line, and only in the session scratch.
 
 If the project has no `CLAUDE.md`, the plugin creates one the first time it needs it. If the project has an `AGENTS.md`, the new file starts with `@AGENTS.md`, so `AGENTS.md` keeps loading.
 
@@ -216,8 +216,8 @@ Nothing is changed while git is in the middle of a merge or rebase.
 | Anchor | Example | Still true if | If not, where it went |
 |---|---|---|---|
 | Path or glob | `src/utils/date.ts`, `src/legacy/**` | It exists, or matches a tracked file. A path git never had, or one it ignores, is left alone. | git rename history first, then a single file with the same name. |
-| Package script | `pnpm test:unit`, `npm run lint` | A `package.json` in the repo has the script. | The closest script name. |
-| make target | `make test` | The `Makefile` has the target. | The closest target. |
+| Package script | `pnpm test:unit`, `npm run lint` | A `package.json` in the repo has the script. A line that says the command fails ("`npm test` fails", "not `npm start`"), or a lesson about it (job 4), is left alone: the missing script is its point. | The closest script name. |
+| make target | `make test` | The `Makefile` has the target. Left alone the same way ("there is no `make test`"). | The closest target. |
 | Dependency | `jest`, `moment` | A manifest lists it (`package.json`, `requirements*.txt`, `pyproject.toml`, `Pipfile`, `Gemfile`, `go.mod`, `Cargo.toml`). | Reported only, when git history shows it was removed. A line that says not to use it ("`date-fns`, not `moment`") is left alone. |
 | Code name in backticks | `parseInvoice()` | `git grep -w` finds it outside the instruction files. | Reported only, when git history shows it was removed. |
 
@@ -231,7 +231,7 @@ What happens with a stale line:
 
 ### Job 3: Apply a rule only where it belongs
 
-`remember` requires a `where`. The plugin pushes back if a line names a folder but is meant to apply everywhere, or if a glob matches no file.
+`remember` requires a `where`. The plugin pushes back if a line names a folder but is meant to apply everywhere, or if a glob matches no file. A word the line itself calls a script, target or command ("there is no `test` script") is not taken for the `test/` folder.
 
 | Scope | Example | Lives in | Shown |
 |---|---|---|---|
@@ -253,21 +253,36 @@ A rule is shown at most once per session, and that resets after `/compact` and `
 
 **Catching it.**
 
-- `PostToolUseFailure` on Bash notes the failure in the session scratch. It keeps a scrubbed command signature (`npm test`, without the arguments), the exit code, and the first error line, scrubbed and cut to 120 characters. The signature skips leading `VAR=value` assignments, so `PGPASSWORD=… psql -h db app` is kept as `psql`, and the value never reaches it.
-- A later command of the same kind may succeed: the same program or script, within the next few commands. Then `PostToolUse` nudges Claude: "`npm test` failed (missing script), then `npm run test:unit` worked. If that's how this project works, keep it as a lesson."
+- `PostToolUseFailure` on Bash notes a failed command in the session scratch. Only a command that ran and exited non-zero counts: a denied, interrupted or timed-out one is not a failure. The note keeps:
+  - the signature: the program and its script or subcommand (`npm test`), never the arguments. Leading `VAR=value` assignments are skipped, so `PGPASSWORD=… psql -h db app` is kept as `psql`;
+  - the exit code and the kind of error. A wrong command can be a missing script, no make target, an unknown command or option, command not found, a wrong version, a missing module, a missing file or no permission. Failing tests and build errors mean the code is wrong. Network errors are flaky;
+  - one line of the error, scrubbed, with the home folder written as `~` and the project as `.`, cut to 120 characters;
+  - the names of long options (`--legacy-peer-deps`), never their values;
+  - a 12-character hash that tells a retry of the same command line. The command itself is never kept.
+- A later command may then do the same job and work, within the next five commands. The same job means the same script, subcommand or program: `npm test`, `make test` and `npm run test:unit` all test, and `pytest` and `uv run pytest` both run pytest. If it is a different command, or the same one with a new option, `PostToolUse` nudges Claude once. The nudge reads: "`npm test` failed (missing script), then `npm run test:unit` worked. If that is how this project works, and not a slip, keep it as a lesson: call remember with kind "lesson", where "everywhere" (or the folder it is true for), on "npm test", fails "missing script", and a line saying what works and why. Don't keep typos, flaky network errors or failures your own code caused."
+- There is no nudge after:
+  - a retry of the same command;
+  - a typo (`pnmp` for `pnpm`, `git stauts`, `--wacth`);
+  - a network error, failing tests or a build error;
+  - a failure a kept or hand-written line already covers: a lesson about the command, or a line naming it with "not", "never" or "instead".
 - When you correct Claude ("no, that's not how it works here…"), the prompt nudge from job 1 fires.
-- The nudge also says what not to keep: typos and flaky network errors.
 
-**Keeping it.** Claude calls `remember` with `kind: lesson`: what works, what fails, and why.
+**Keeping it.** Claude calls `remember` with `kind: lesson`, saying what works and why, plus two optional fields:
 
-- A lesson that applies everywhere goes under "How this project really works" in `CLAUDE.md`. There Claude sees the right command before it tries the wrong one.
-- A lesson tied to one command can also carry `on: ^pytest` and an error signature.
+- `on`: the command, as typed (`npm test`) or as a regex starting with `^`.
+- `fails`: how it fails, named as the nudge names it (`missing script`) or as a few words of the error.
+
+A lesson that applies everywhere goes under "How this project really works" in `CLAUDE.md`. There Claude sees the right command before it tries the wrong one. `on` and `fails` stay in the ledger.
 
 **Bringing it back.**
 
 - In the next session, the `CLAUDE.md` line is already loaded.
-- If Claude still runs the failing command and it fails the same way, the lesson is attached to the failure at once, so nothing has to be worked out again.
-- If the lesson says a command can never work here (a missing script, say), `PreToolUse` holds the command and points to the right one.
+- Claude may still run the command, and it may fail the way the lesson says. Then `PostToolUseFailure` attaches the lesson to the failure at once, so nothing has to be worked out again. A hand-written line that names the failing command with "not", "never" or "instead" comes back the same way, unless job 6 already checks it as a rule.
+- A lesson whose `fails` is a missing npm script or make target makes `PreToolUse` look before each matching command. It reads the nearest `package.json` above the working folder, or the Makefile. While the script or target is still missing, the command is held, with the lesson and the scripts that do exist. Once the script is added, the hold lifts by itself.
+- The hold doesn't judge what it can't see:
+  - a command run in a workspace or another folder (`-w`, `--filter`, `--prefix`);
+  - `--if-present`;
+  - a Makefile that includes another, or makes targets from patterns.
 
 ### Job 5: Keep the instructions clean
 
@@ -367,9 +382,9 @@ A match becomes `[secret removed]`. If an item is mostly secret, the plugin refu
 |---|---|---|---|
 | `SessionStart` | all | Checks end conditions and review dates, scans for stale anchors, runs the lint, follows hand edits, prunes old scratch files. | A short note: what ended, what's stale, how to keep things. |
 | `UserPromptSubmit` | (none) | Checks for signal words, task-rule triggers, `/never-say-it-twice:allow`, end conditions. | A nudge, the matching task rules, "rule ended". |
-| `PreToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit`, plus the memory tools | Approves the plugin's own memory tools, but asks you before an enforced rule is ended, replaced or edited. Denies an action that breaks an enforced rule, a secret going into a kept file, and direct edits to the ledger or the session scratch. Notes a first break, and edits and commands that a gate waits for. | An allow or ask for the memory tools, a deny with a reason, or nothing. |
-| `PostToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit` | Counts a break noted before the tool ran, and tells Claude. Marks the commands a gate waits for. Re-checks after git commands and file moves. Later steps add a nudge after a success that follows a failure. | `additionalContext` |
-| `PostToolUseFailure` | The same | Counts a break by a failed Bash command. Step 4 adds noting the failure and attaching a matching lesson. | `additionalContext` |
+| `PreToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit`, plus the memory tools | Approves the plugin's own memory tools, but asks you before an enforced rule is ended, replaced or edited. Denies an action that breaks an enforced rule, a secret going into a kept file, and direct edits to the ledger or the session scratch. Notes a first break, and edits and commands that a gate waits for. Holds a command a lesson says can't work here (a missing script or make target), while that is still so. | An allow or ask for the memory tools, a deny with a reason, or nothing. |
+| `PostToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit` | Counts a break noted before the tool ran, and tells Claude. Marks the commands a gate waits for. Re-checks after git commands and file moves. Nudges Claude to keep a lesson when a different command does the job of one that just failed. | `additionalContext` |
+| `PostToolUseFailure` | The same | Counts a break by a failed Bash command. Notes the failure in the scratch, and attaches a kept lesson about it. | `additionalContext` |
 | `Stop` | (none) | The capture safety net, `at: stop` rules, writing counters to the ledger. | One block, or nothing. |
 | `SessionEnd` | (none) | Deletes the session scratch, well within its 1.5 s budget. | Nothing. |
 

@@ -160,6 +160,21 @@ class Commands(StaleCase):
         self.assertIn("no package.json has a script `format`", " ".join(result.notes()))
         self.assertFalse(result.fixed, "scripts are only ever proposed")
 
+    def test_a_line_saying_a_command_fails_is_not_stale(self):
+        self.claude_md("- `npm test` fails here: run the tests with `npm run test:unit`.",
+                       "- There is no `make test`; use `make test-all`.",
+                       "- Run `pnpm test:unit`, not `pnpm test:all`.",
+                       "- Start it with `npm start`.")
+        self.assertEqual([f.old for f in self.all_findings(self.check())], ["npm start"])
+
+    def test_a_lesson_about_a_missing_script_is_not_stale(self):
+        out = memory.remember(self.root, {"text": "Run the unit tests with `npm run test:unit`, since `npm test` "
+                                                  "has nothing to run", "kind": "lesson", "where": "everywhere",
+                                          "on": "npm test", "fails": "missing script"})
+        self.assertTrue(out.ok, out.text)
+        self.commit("Lesson")
+        self.assertEqual(self.all_findings(self.check()), [])
+
     def test_make_targets(self):
         self.claude_md("- Build with `make build`, test with `make test`, ship with `make deploy`.",
                        "- Make sure the database is up first; make it quick.",

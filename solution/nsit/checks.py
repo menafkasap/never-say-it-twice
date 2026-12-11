@@ -517,7 +517,7 @@ def collect(root: Path, ledger: Optional[Ledger]) -> List[Rule]:
             if line is not None:
                 claimed.add((line.file, line.lineno))
         check, compiled = _usable(entry.get("check")), False
-        if check is None and not entry.get("check_off"):
+        if check is None and not entry.get("check_off") and entry.get("kind") != "lesson":  # a lesson isn't a rule
             check, compiled = compile_text(root, text, scope, bool(entry.get("until"))), True
         if check:
             rules.append(Rule(str(entry.get("id")), text, str(entry.get("why") or ""), check, compiled, entry,

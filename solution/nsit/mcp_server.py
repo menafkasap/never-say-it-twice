@@ -32,6 +32,11 @@ When a rule can be broken by an action (editing some files, running a command, a
 before a commit), give `remember` a check. Rules that keep getting broken are then blocked instead of reminded. When \
 the user says a rule was broken again, call `broken`. A block is only lifted by the user, never by you.
 
+When a command fails and a different one works, and that is how this project works (not a typo, a flaky network \
+or a bug in your own code), keep a lesson: `remember` with kind "lesson", where "everywhere" (or its folder), `on` \
+(the command that failed) and `fails` (how it failed, as the plugin's note names it). It goes into CLAUDE.md, and \
+`on` brings it back the moment that command fails again, so it needs no where.before.
+
 When a kept line changes what you do, say so in one short line, so the user sees it at work."""
 
 _WHERE = {
@@ -115,6 +120,15 @@ TOOLS = [
                 "where": _WHERE,
                 "until": _UNTIL,
                 "check": _CHECK,
+                "on": {"type": "string",
+                       "description": "Lessons only: the command the lesson is about, as typed (like `npm test`), "
+                                      "or a regex starting with ^. When it fails again, the lesson comes back at "
+                                      "once."},
+                "fails": {"type": "string",
+                          "description": "Lessons only, with on: how that command fails, as the plugin's note names "
+                                         "it (like `missing script`) or a few words of the error. With a missing "
+                                         "script or make target, the command is held before it runs while that is "
+                                         "still so."},
                 "replaces": {"type": "string",
                              "description": "The id, FILE:LINE or text of the line this one changes or replaces."},
                 "new": {"type": "boolean",

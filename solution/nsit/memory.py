@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import checks, ends, globs, instructions, scrub, textsim
+from . import checks, ends, failures, globs, instructions, scrub, textsim
 from .instructions import Line
 from .ledger import Entry, Ledger, LedgerError
 from .lock import project_lock
@@ -136,6 +136,27 @@ def _clean_until(raw: Any) -> Optional[Dict[str, str]]:
     return until
 
 
+def _clean_on(args: Dict[str, Any], kind: str, env: List[str]) -> Tuple[str, str]:
+    """A lesson's command (as typed, or a regex starting with ^) and how it fails."""
+    on = scrub.scrub(_one_line(args.get("on")).strip("`"), env)[0]
+    fails = scrub.scrub(_one_line(args.get("fails")), env)[0][:80]
+    if not on and not fails:
+        return "", ""
+    if kind != "lesson":
+        raise Refusal("Not kept: `on` and `fails` are for lessons (kind: lesson).")
+    if not on:
+        raise Refusal("Not kept: `fails` needs `on`, the command that fails.")
+    if on.startswith("^"):
+        try:
+            checks._regex(on, "on")
+        except checks.CheckError as err:
+            raise Refusal(f"Not kept: {str(err).replace('check.on', '`on`')}") from None
+    elif not checks._command_words(on):
+        raise Refusal("Not kept: `on` must be the command as you would type it, like `npm test`, or a regular "
+                      "expression starting with ^.")
+    return on, fails
+
+
 def _clean(root: Path, args: Any, env: List[str]) -> Tuple[Dict[str, Any], List[str]]:
     if not isinstance(args, dict):
         raise Refusal("Not kept: the arguments must be an object.")
@@ -162,7 +183,8 @@ def _clean(root: Path, args: Any, env: List[str]) -> Tuple[Dict[str, Any], List[
         check = checks.clean(root, args.get("check"))
     except checks.CheckError as err:
         raise Refusal(f"Not kept: {err}") from None
-    clean.update(kind=kind, where=where, until=until, check=check, new=bool(args.get("new")),
+    on, fails = _clean_on(args, kind, env)
+    clean.update(kind=kind, where=where, until=until, check=check, on=on, fails=fails, new=bool(args.get("new")),
                  confirm_scope=bool(args.get("confirm_scope")))
     notes = []
     kinds = [k for k in found + found_where + found_until]
@@ -248,6 +270,22 @@ def _home_kind(where: Dict[str, Any]) -> str:
     return "ledger"
 
 
+_NAME_OF = r"(?:script|target|task|command|job|step|hook)s?"
+
+
+def _used_as_folder(text: str, anchor: str) -> bool:
+    """Does the line use this word as a folder? Not when every mention of it says it names a script,
+    a make target or a command, as in "there is no `test` script"."""
+    spans = list(re.finditer(rf"`{re.escape(anchor.rstrip('/'))}/?`", text))
+    if not spans:
+        return True
+    for span in spans:
+        after, before = text[span.end():span.end() + 20], text[max(0, span.start() - 20):span.start()]
+        if not (re.match(rf"\s+{_NAME_OF}\b", after, re.I) or re.search(rf"\b{_NAME_OF}\s+$", before, re.I)):
+            return True
+    return False
+
+
 def _check_scope(root: Path, a: Dict[str, Any]) -> None:
     """A line that names a folder probably belongs to that folder, not to every session."""
     if a["confirm_scope"]:
@@ -257,7 +295,7 @@ def _check_scope(root: Path, a: Dict[str, Any]) -> None:
             anchor = anchor[2:]
         if not anchor or anchor.startswith(("/", "~", ".")) or ".." in anchor.split("/"):
             continue  # outside the project, or the project root itself
-        if (root / anchor).is_dir():
+        if (root / anchor).is_dir() and _used_as_folder(a["text"], anchor):
             raise Refusal(
                 f"Not kept yet: the line names `{anchor}/`. If it only applies there, call remember again "
                 f'with where.paths ["{anchor}/**"]. If it really applies everywhere, call again with '
@@ -307,6 +345,22 @@ def _related_message(related: List[Candidate]) -> str:
     return ("Not kept yet: these lines look related:\n" + listed + "\n"
             "If the new line changes or replaces one of them, call remember again with replaces set to its "
             "ref (an id or FILE:LINE). If it is a separate rule, call again with new: true.")
+
+
+def _lesson_words(entry: Entry) -> str:
+    """How a lesson comes back, in one line."""
+    on = str(entry.get("on") or "")
+    if not on:
+        if re.search(r"`[^`]+`", str(entry.get("text") or "")):
+            return "It comes back when a command it names in backticks fails."
+        return ""
+    fails = str(entry.get("fails") or "")
+    line = f"It comes back as soon as `{on}` fails" + (f" ({fails})" if fails else "") + "."
+    hold = failures.hold_kind(entry)
+    if hold:
+        what = "script" if hold == "missing script" else "target"
+        line += f" While the {what} is still missing, `{on}` is held before it runs."
+    return line
 
 
 def _check_words(root: Path, entry: Entry) -> str:
@@ -390,6 +444,10 @@ def _remember(root: Path, args: Any) -> Outcome:
                          "own and they are merged.")
     if a["check"]:
         entry["check"] = a["check"]
+    if a["on"]:
+        entry["on"] = a["on"]
+    if a["fails"]:
+        entry["fails"] = a["fails"]
     entry.update(breaks=[], stage="remind", history=[{"on": today(), "event": "kept"}])
 
     where_written = _write(root, ledger, entry, target, home_kind, claude_md_rel)
@@ -400,7 +458,9 @@ def _remember(root: Path, args: Any) -> Outcome:
                instructions.render(entry) if entry["home"] != "ledger" else entry["text"]]
     if entry.get("until"):
         message.append(f"It ends {_until_words(entry['until'])}.")
-    message.append(_check_words(root, entry))
+    words = _lesson_words(entry) if entry["kind"] == "lesson" and not entry.get("check") else _check_words(root, entry)
+    if words:
+        message.append(words)
     if target is not None:
         message.append(f"It replaces {target.ref}: {target.text}")
     message.extend(notes)
@@ -503,6 +563,8 @@ def describe(entry: Entry) -> str:
     parts.append(f"applies: {_where_words(entry.get('where') or {})}")
     if entry.get("until"):
         parts.append(f"ends {_until_words(entry['until'])}")
+    if entry.get("on"):
+        parts.append(f"on: `{entry['on']}`" + (f" ({entry['fails']})" if entry.get("fails") else ""))
     if entry.get("check"):
         parts.append(f"check: {checks.describe(entry['check'])}")
     breaks = len(entry.get("breaks") or [])

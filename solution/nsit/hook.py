@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import audit, checks, ends, gate, instructions, memory, scratch, scrub, shell, stale, sync, textsim
+from . import audit, checks, ends, failures, gate, instructions, memory, scratch, scrub, shell, stale, sync, textsim
 from .ledger import Entry, Ledger, LedgerError
 from .lock import project_lock
 from .project import LEDGER_REL, RULES_REL, busy, data_dir, find_root, git, project_path
@@ -341,7 +341,29 @@ def pre_tool_use(data: Dict[str, Any]) -> Output:
             out = out or next((o for o in (_touches_enforced(root, r, tool, tin) for r in guarded) if o), None)
             if out:
                 return out
-        return _enforce(data, root, tool, tin, cwd)
+        return _hold(root, command, cwd) or _enforce(data, root, tool, tin, cwd)
+    return None
+
+
+def _hold(root: Path, command: str, cwd: Optional[str]) -> Output:
+    """Job 4: hold a command a kept lesson says can't work here, while the project still shows that."""
+    try:
+        lessons = failures.holding(Ledger(root))
+    except LedgerError:
+        return None
+    if not lessons:
+        return None
+    here = Path(cwd) if cwd else root
+    for words in shell.commands(command):
+        for entry in lessons:
+            why = failures.cannot_work(root, here, words, entry)
+            if why:
+                line = instructions.locate(root, entry)
+                at = f"{line.file}:{line.lineno}" if line is not None else "the ledger"
+                return _decision("deny", f"never-say-it-twice held this: `{shell.signature(words)}` can't work here: "
+                                         f"{why}. The lesson `{entry.get('id')}` ({instructions.attribution(entry)}, "
+                                         f"{at}) says: \"{str(entry.get('text')).rstrip('.')}.\" Do what it says "
+                                         "instead. The hold lifts by itself once that changes.")
     return None
 
 
@@ -558,18 +580,56 @@ def post_tool_use(data: Dict[str, Any]) -> Output:
     notes, notices = _settle(data, ok=True) if tool in FILE_TOOLS or tool == "Bash" else ([], [])
     if tool == "Bash":
         more, shown = _after_bash(data)
-        notes, notices = notes + more, notices + shown
+        notes, notices = notes + more + _learn(data, ok=True), notices + shown
     if not notes:
         return None
     return _context("PostToolUse", "never-say-it-twice: " + " ".join(notes), _notice(notices))
 
 
 def post_tool_use_failure(data: Dict[str, Any]) -> Output:
-    """A failed Bash command that broke a rule still counts as a break; a failed edit changed nothing."""
+    """A failed Bash command that broke a rule still counts as a break; a failed edit changed nothing.
+    A failed Bash command is also noted, and a kept lesson about it comes back at once."""
     notes, notices = _settle(data, ok=False)
+    if str(data.get("tool_name")) == "Bash" and not data.get("is_interrupt"):
+        notes += _learn(data, ok=False)
     if not notes:
         return None
     return _context("PostToolUseFailure", "never-say-it-twice: " + " ".join(notes), _notice(notices))
+
+
+def _learn(data: Dict[str, Any], ok: bool) -> List[str]:
+    """Job 4. After a failed command: note it, and bring back a kept lesson about it. After one that
+    worked: if it is a different way around a recent failure, nudge Claude to keep a lesson."""
+    tin = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    command = str(tin.get("command") or "")
+    sid = str(data.get("session_id") or "")
+    if not command or (ok and not scratch.load(sid).get("failures")):
+        return []
+    root = _root(data)
+    try:
+        ledger: Optional[Ledger] = Ledger(root)
+    except LedgerError:
+        ledger = None
+    error = str(data.get("error") or "")
+    with project_lock(root):
+        state = scratch.load(sid)
+        if ok:
+            found = failures.fixed(state, command)
+        else:
+            failure = failures.note(state, command, error, root, sorted(scrub.env_values(root)))
+        scratch.save(sid, state)
+    if ok:
+        if found is None:
+            return []
+        failed, worked = found
+        if failures.known(root, ledger, [f["sig"].split() for f in failed], failed[0]["kind"]):
+            return []
+        return [failures.nudge(failed, worked)]
+    if failure is None:
+        return []
+    found_lessons = failures.lessons_for(root, ledger, shell.commands(command), failure["kind"],
+                                         failures._output(error))
+    return failures.lesson_note(root, found_lessons)
 
 
 def _after_bash(data: Dict[str, Any]) -> Tuple[List[str], List[str]]:
