@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
-from typing import FrozenSet, Iterable
+from typing import FrozenSet, Iterable, List, Tuple
 
 _STOP = set("""
 a an the to of in on for and or but is are was were be been being it its this that these those
@@ -14,7 +14,9 @@ really please only all any some each every now always when while where which wha
 """.split())
 
 # Verbs and nouns so common in instructions that sharing them says nothing about the topic.
-_WEAK = set("use run make add keep get set put go need want let file code thing way instead rather".split())
+_WEAK = set("""use uses used using run runs ran running make makes made making add adds added adding keep keeps kept
+keeping get gets got getting set sets setting put puts putting go goes went going need needs needed needing want wants
+wanted wanting let lets letting file files code thing things way ways instead rather""".split())
 
 _SLUG_STOP = set("a an the to of in on for and or is are be it this that with as at by from we our you your".split())
 
@@ -50,9 +52,18 @@ def negated(text: str) -> bool:
 
 
 def _stem(word: str) -> str:
+    """Rough, but the same for every form: "store", "stores", "stored" and "storing" all give "stor",
+    "commit" and "committing" both give "commit"."""
+    if len(word) > 4 and word.endswith(("ies", "ied")):
+        return word[:-3] + "y"
     for suffix in ("ing", "ed", "s"):
         if word.endswith(suffix) and len(word) > len(suffix) + 2 and not word.endswith("ss"):
-            return word[: -len(suffix)]
+            word = word[: -len(suffix)]
+            break
+    if len(word) > 3 and word.endswith("e"):
+        word = word[:-1]
+    if len(word) > 3 and word[-1] == word[-2] and word[-1] not in "aeiou":
+        word = word[:-1]
     return word
 
 
@@ -103,6 +114,74 @@ def is_duplicate(a: str, b: str) -> bool:
     if aa and ab and aa.isdisjoint(ab):
         return False
     return similarity(a, b) >= 0.85
+
+
+# Where a line turns from what to do to what not to do: "Use `pnpm`, not `npm`", "Don't use `jest`; use
+# `vitest`", "Use X, but never Y".
+_CLAUSE_BREAK = re.compile(r"\s*;\s*|(?<=[.!?])\s+|\s*,?\s*\bbut\b\s*"
+                           r"|\s*[,(\u2014\u2013]\s*(?=(?:not|never|no|don'?t|do not|avoid)\b)", re.IGNORECASE)
+_DENIED_AFTER = re.compile(r"\b(?:instead of|rather than)\b|(?<=\bprefer\b)(?=.*\sover\s)|\sover\s", re.IGNORECASE)
+
+
+def _clauses(text: str) -> List[Tuple[str, bool]]:
+    """The parts of a line, each with whether it says not to. What follows "instead of", "rather than" or
+    "prefer X over" is what not to do."""
+    out: List[Tuple[str, bool]] = []
+    for part in _CLAUSE_BREAK.split(text):
+        if not part or not part.strip():
+            continue
+        cut = re.search(r"\b(?:instead of|rather than)\b", part, re.IGNORECASE)
+        if cut is None and re.search(r"\bprefer", part, re.IGNORECASE):
+            cut = re.search(r"\sover\s", part, re.IGNORECASE)
+        if cut is not None:
+            out.append((part[:cut.start()], negated(part[:cut.start()])))
+            out.append((part[cut.end():], True))
+        else:
+            out.append((part, negated(part)))
+    return out
+
+
+def _terms(text: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
+    """What a part of a line points at (each backticked span or path as one term), and that plus its other
+    content words."""
+    marks = {_stem(a) if a.isalpha() else a for a in anchors(text)}
+    words = stems(_PATHLIKE.sub(" ", _BACKTICK.sub(" ", text)))
+    return frozenset(marks), frozenset(marks | words)
+
+
+@lru_cache(maxsize=4096)
+def stance(text: str) -> Tuple[FrozenSet[str], FrozenSet[str], FrozenSet[str]]:
+    """What a line says to do and what it says not to do, as terms, and what it points at. A term on both
+    sides ("`jest` for unit tests, not for e2e tests") is left out: the line itself tells the cases apart."""
+    pos, neg, marks = set(), set(), set()
+    for part, denied in _clauses(strip_attribution(body(text))):
+        points, terms = _terms(part)
+        marks |= points
+        (neg if denied else pos).update(terms)
+    both = pos & neg
+    return frozenset(pos - both), frozenset(neg - both), frozenset(marks)
+
+
+def relation(a: str, b: str) -> str:
+    """"same" when two lines say the same thing, "opposed" when one says not to do what the other says to
+    do, "" otherwise. Rough on purpose: it only feeds a proposal, so a wrong guess costs little."""
+    pa, na, ma = stance(a)
+    pb, nb, mb = stance(b)
+    size_a, size_b = len(pa) + len(na), len(pb) + len(nb)
+    if not size_a or not size_b:
+        return ""
+    small, big = min(size_a, size_b), max(size_a, size_b)
+    agree = len(pa & pb) + len(na & nb)
+    against = (pa & nb) | (na & pb)
+    if against:
+        # Denying exactly what the other line says to do ("Don't use `jest`") needs less in common than
+        # denying only part of it ("Never use `any` in TypeScript" against "Use TypeScript strict mode").
+        whole = (bool(nb) and pa & nb == nb) or (bool(na) and na & pb == na)
+        need = 0.5 if whole else 0.75
+        return "opposed" if (len(against) + agree) / small >= need else ""
+    if ma and mb and ma.isdisjoint(mb):
+        return ""
+    return "same" if agree / small >= 0.75 and agree / big >= 0.5 else ""
 
 
 def is_related(a: str, b: str) -> bool:

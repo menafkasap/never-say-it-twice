@@ -199,7 +199,7 @@ def user_prompt_submit(data: Dict[str, Any]) -> Output:
             with project_lock(root):
                 state = scratch.load(sid)
                 state["last_signals"] = {"prompt_id": data.get("prompt_id"), "signals": found,
-                                         "strong": gate.strong(found)}
+                                         "net": gate.clear(prompt)}
                 scratch.save(sid, state)
             nudge = gate.NUDGE
     if not notes and not nudge:
@@ -731,7 +731,7 @@ def stop(data: Dict[str, Any]) -> Output:
         return None
     sid, prompt_id = str(data.get("session_id") or ""), str(data.get("prompt_id") or "")
     state = scratch.load(sid)
-    if not state.get("edited") and not (state.get("last_signals") or {}).get("strong"):
+    if not state.get("edited") and not (state.get("last_signals") or {}).get("net"):
         return None
     root = _root(data)
     try:

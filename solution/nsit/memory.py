@@ -468,6 +468,8 @@ def _remember(root: Path, args: Any) -> Outcome:
         if branch and not branch.startswith("#") and ends.branch_ref(root, branch) is None:
             notes.append(f"There is no branch `{branch}` yet: the rule ends once it exists, gets commits of its "
                          "own and they are merged.")
+    if a["confirm_scope"] and entry["where"].get("everywhere") and named_folder(root, a["text"]):
+        entry["scope_confirmed"] = True  # names a folder, but the user said it applies everywhere
     if a["check"]:
         entry["check"] = a["check"]
     if a["on"]:

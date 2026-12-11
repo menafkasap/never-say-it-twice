@@ -6,7 +6,7 @@ from test_enforce import HookCase
 import json
 import unittest
 
-from nsit import memory, moments, tidy
+from nsit import memory, moments, textsim, tidy
 from nsit.ledger import Ledger
 
 LINT_RULE = {"text": "Run `pnpm lint` before committing", "why": "CI rejects lint errors", "kind": "rule",
@@ -120,14 +120,34 @@ class StopNet(HookCase):
         return self.hook("Stop", prompt_id=prompt_id, stop_hook_active=active, last_assistant_message="done",
                          session_id=sid)
 
-    def test_a_strong_signal_and_nothing_kept_sends_claude_back_once(self):
+    def test_a_clear_signal_and_nothing_kept_sends_claude_back_once(self):
         self.hook("UserPromptSubmit", prompt="From now on, always use tabs in this repo.", prompt_id="p1")
         out = self.stop("p1")
         self.assertEqual(out["decision"], "block")
-        self.assertIn("The user's message had \"from now on\", \"always\" in it, and nothing was kept this turn.",
+        self.assertIn("The user's message had \"from now on\" in it, and nothing was kept this turn.", out["reason"])
+        self.assertIn("If not, just end your turn: don't mention this check or say that there was nothing to keep.",
                       out["reason"])
         self.assertIsNone(self.stop("p1", active=True))
         self.assertIsNone(self.stop("p1"), "once")
+
+    def test_plain_requests_get_the_nudge_at_most_never_the_net(self):
+        plain = ("The cart always shows the wrong total, can you look?", "Checkout never loads on Safari. Any idea why?",
+                 "The spinner keeps going until I refresh the page.", "No, the total is still wrong after your change.",
+                 "Remember to update the changelog when you fix the cart.", "Do you remember when this test broke?",
+                 "No, we still see the bug on staging.", "How many times does the retry loop run?",
+                 "Wait until the deploy finishes, then check the logs.", "The next time I run it, it fails.",
+                 "No, never mind the header, fix the footer.")
+        for n, prompt in enumerate(plain):
+            self.hook("UserPromptSubmit", prompt=prompt, prompt_id=f"plain{n}")
+            self.assertIsNone(self.stop(f"plain{n}"), prompt)
+        nudged = self.hook("UserPromptSubmit", prompt=plain[0], prompt_id="again")
+        self.assertIn("this message may hold something to keep", self.context(nudged), "the quiet nudge stays")
+        clear = ("Remember: we deploy on Fridays only.", "We've decided to drop Node 16.", "No, we use pnpm in this repo.",
+                 "That's not how we do it here.", "I already told you not to edit generated files.",
+                 "Next time, ask before deleting files.", "Please don't do that again.")
+        for n, prompt in enumerate(clear):
+            self.hook("UserPromptSubmit", prompt=prompt, prompt_id=f"clear{n}")
+            self.assertEqual((self.stop(f"clear{n}") or {}).get("decision"), "block", prompt)
 
     def test_no_net_when_a_memory_tool_ran_or_the_signal_was_weak(self):
         self.hook("UserPromptSubmit", prompt="Never commit straight to main.", prompt_id="p1")
@@ -202,6 +222,41 @@ class Tidy(ProjectCase):
         done = run_plugin("hook", "SessionStart", stdin=json.dumps({"session_id": "s", "cwd": str(self.root),
                                                                      "source": "startup"}))
         self.assertIn("could be cleaner", done.stdout)
+
+    def test_pairs_that_say_the_same_or_the_opposite(self):
+        same = (("Use `pnpm`, not `npm`.", "Always use `pnpm` instead of `npm`."),
+                ("Dates are stored in UTC.", "Store all dates in UTC."),
+                ("Always run `pnpm lint` before committing.", "Run `pnpm lint` before you commit."))
+        opposed = (("Use tabs for indentation.", "Don't use tabs for indentation."),
+                   ("Use `jest` for tests.", "Don't use `jest`; use `vitest`."),
+                   ("Commit straight to `main`.", "Never commit straight to `main`."),
+                   ("Use spaces, not tabs.", "Use tabs for indentation."),
+                   ("Prefer `vitest` over `jest`.", "Use `jest` for tests."))
+        apart = (("Run `npm test` before committing.", "Run `npm run lint` before committing."),
+                 ("Never use `any` in TypeScript.", "Use TypeScript strict mode."),
+                 ("Use `jest` for unit tests, not for e2e tests.", "Write e2e tests with `playwright`."),
+                 ("Don't commit secrets.", "Commit the lockfile."), ("Never push to `main`.", "Push feature branches often."),
+                 ("Use `pnpm`, not `npm`.", "Use tabs for indentation."), ("Run tests before committing.", "Run lint first."),
+                 ("Never edit files in `db/migrations/`.", "Add new migrations in `db/migrations/`."))
+        for pairs, want in ((same, "same"), (opposed, "opposed"), (apart, "")):
+            for a, b in pairs:
+                self.assertEqual((textsim.relation(a, b), textsim.relation(b, a)), (want, want), (a, b))
+        self.write("CLAUDE.md", "# Shop\n\n" + "".join(f"- {a}\n- {b}\n" for a, b in same + opposed[:2]))
+        rep = tidy.report(self.root, Ledger(self.root))
+        self.assertEqual((len(rep.duplicates), len(rep.overlaps)), (3, 2))
+        self.assertIn("May disagree: CLAUDE.md:9 \"Use tabs for indentation.\", written by hand and CLAUDE.md:10",
+                      tidy.text(rep))
+
+    def test_a_folder_line_the_user_confirmed_is_not_reported_again(self):
+        self.write("CLAUDE.md", "# Shop\n")
+        refused = memory.remember(self.root, {"text": "Never import from `src/legacy/` in new code", "kind": "rule",
+                                              "where": {"everywhere": True}})
+        self.assertIn("confirm_scope: true", refused.text)
+        out = memory.remember(self.root, {"text": "Never import from `src/legacy/` in new code", "kind": "rule",
+                                          "where": {"everywhere": True}, "confirm_scope": True})
+        self.assertTrue(out.ok, out.text)
+        self.assertEqual(tidy.report(self.root, Ledger(self.root)).folder_lines, [])
+        self.assertEqual(tidy.lint(self.root, Ledger(self.root)), "")
 
     def test_a_clean_project_has_nothing_to_tidy(self):
         self.write("CLAUDE.md", "# Shop\n\n- Dates are stored in UTC.\n")

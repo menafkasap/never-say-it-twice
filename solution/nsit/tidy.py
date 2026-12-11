@@ -43,6 +43,11 @@ class Report:
         return not (self.duplicates or self.overlaps or self.folder_lines or self.stale or self.budget)
 
 
+def _confirmed(ledger: Optional[Ledger]) -> set:
+    """Ids of kept lines that name a folder but that the user said apply everywhere (confirm_scope)."""
+    return {str(e.get("id")) for e in (ledger.active() if ledger is not None else []) if e.get("scope_confirmed")}
+
+
 def _items(root: Path, ledger: Optional[Ledger]) -> List[Item]:
     owners: Dict[Tuple[str, int], str] = {}
     cache: Dict[str, list] = {}
@@ -64,14 +69,15 @@ def report(root: Path, ledger: Optional[Ledger], with_stale: bool = True) -> Rep
     items = _items(root, ledger)
     for i, a in enumerate(items):
         for b in items[i + 1:]:
-            if textsim.is_duplicate(a.text, b.text):
+            how = "same" if textsim.is_duplicate(a.text, b.text) else textsim.relation(a.text, b.text)
+            if how == "same":
                 out.duplicates.append((a, b))
-            elif textsim.similarity(a.text, b.text, code=False) >= 0.5 and \
-                    textsim.negated(a.text) != textsim.negated(b.text) and textsim.anchors(a.text) & textsim.anchors(b.text):
-                out.overlaps.append((a, b))  # about the same thing, one says not to: they may disagree
+            elif how == "opposed":
+                out.overlaps.append((a, b))  # one says not to do what the other says to do
     claude_md = relpath(root, instructions.claude_md(root))
+    confirmed = _confirmed(ledger)
     for item in items:
-        if item.where.rsplit(":", 1)[0] == claude_md:
+        if item.where.rsplit(":", 1)[0] == claude_md and item.ref not in confirmed:
             folder = memory.named_folder(root, item.text)
             if folder:
                 out.folder_lines.append((item, folder))
@@ -104,7 +110,8 @@ def text(rep: Report) -> str:
         add(f"May disagree: {a} and {b}. Ask the user which one stands.")
     for item, folder in rep.folder_lines[:MAX_ITEMS]:
         add(f"Names a folder but applies everywhere: {item}. If it is only about `{folder}/`, scope it there "
-            f"(where.paths [\"{folder}/**\"]), so it stays out of every other folder.")
+            f"(where.paths [\"{folder}/**\"]), so it stays out of every other folder. If the user says it really "
+            "applies everywhere, keep it with remember (replaces it, confirm_scope: true) and it won't come up again.")
     for finding in rep.stale[:MAX_ITEMS]:
         fix = f"; likely `{finding.new}` ({finding.how})" if finding.new else ""
         add(f"Points at nothing: {finding.where} names `{finding.old}`, but "

@@ -222,15 +222,15 @@ def at_stop(root: Path, ledger: Optional[Ledger], rules: Sequence[checks.Rule], 
 
 
 def capture_net(state: Dict[str, Any], prompt_id: str) -> str:
-    """The safety net of job 1: the prompt had a strong signal and no memory tool ran this turn."""
+    """The safety net of job 1: the prompt had a clear signal and no memory tool ran this turn."""
     signals = state.get("last_signals") or {}
-    if not prompt_id or signals.get("prompt_id") != prompt_id or not signals.get("strong") or signals.get("netted"):
+    if not prompt_id or signals.get("prompt_id") != prompt_id or not signals.get("net") or signals.get("netted"):
         return ""
     if state.get("kept_in") == prompt_id:
         return ""
     signals["netted"] = True
     state["last_signals"] = signals
-    said = ", ".join(f"\"{s}\"" for s in signals.get("signals") or [] if s in gate.STRONG)
-    return (f"The user's message had {said or 'a strong signal'} in it, and nothing was kept this turn. If it holds "
+    said = ", ".join(f"\"{s}\"" for s in signals.get("net") or [] if s in gate.CLEAR)
+    return (f"The user's message had {said or 'a clear signal'} in it, and nothing was kept this turn. If it holds "
             "a decision, rule or correction that should outlast this task, keep it with `remember` now. If not, "
-            "say in one short line that there was nothing to keep.")
+            "just end your turn: don't mention this check or say that there was nothing to keep.")

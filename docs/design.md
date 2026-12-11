@@ -166,7 +166,13 @@ The `text` field is only a pointer for finding the line again. The file named in
 
 1. The `remember` tool's description tells Claude when to use it. That covers a decision, a rule, a preference, a correction, a temporary constraint, or your OK on an approach that matters beyond the current task.
 2. `UserPromptSubmit` checks your message for signal words such as *agreed, decided, from now on, let's use, always, never, don't, until, for now, because, btw, remember, instead of*, or *no that's wrong*. On a match it adds a one-line nudge: "This message may hold something to keep. If it does, keep it with `remember`." The scratch file gets only the names of the matched signals, never your text.
-3. `Stop` is the safety net. Suppose the message had a strong signal (*from now on, always, never, until, remember, we decided*) and no memory tool was called this turn. Then `Stop` sends Claude back once, either to keep it or to say there is nothing to keep.
+3. `Stop` is the safety net. Suppose the message had a clear signal and no memory tool was called this turn. Then `Stop` sends Claude back once to keep it. If there is nothing to keep, Claude just ends its turn without mentioning it. The clear signals say outright that something should outlast the task:
+   - *from now on*, *going forward* or *next time, …*;
+   - *remember* given as an instruction (*remember: …*, *remember that …*), but not *remember to …*;
+   - *we decided* or *we agreed*;
+   - a correction about how things are done here: *that's not how we do it*, *I already told you*, *No, we use …*.
+
+   A plain *always*, *never*, *until*, a bare *No,* or *remember to* also turn up in bug reports ("the cart always shows the wrong total"). They only get the nudge.
 
 **Keeping it.** `remember` takes the line, the reason, the kind (decision, rule or lesson), who said it, where it applies, when it ends, an optional check, and what it replaces.
 
@@ -231,7 +237,7 @@ What happens with a stale line:
 
 ### Job 3: Apply a rule only where it belongs
 
-`remember` requires a `where`. The plugin pushes back if a line names a folder but is meant to apply everywhere, or if a glob matches no file. A word the line itself calls a script, target or command ("there is no `test` script") is not taken for the `test/` folder.
+`remember` requires a `where`. The plugin pushes back if a line names a folder but is meant to apply everywhere, or if a glob matches no file. A word the line itself calls a script, target or command ("there is no `test` script") is not taken for the `test/` folder. If you confirm that such a line applies everywhere (`confirm_scope`), the ledger marks it, and the lint and tidy stop raising it.
 
 | Scope | Example | Lives in | Shown |
 |---|---|---|---|
@@ -299,6 +305,7 @@ A lesson that applies everywhere goes under "How this project really works" in `
 **Over time.**
 
 - At session start a lint looks for lines said twice across files, pairs that may disagree, folder-specific lines sitting in `CLAUDE.md`, and files over budget. It reports to Claude in one line, and tells Claude not to bring it up unprompted. Lines that point at nothing are reported by job 2's scan.
+- Pairs are found by what each line says to do and what it says not to do. "Use `pnpm`, not `npm`" is for `pnpm` and against `npm`, and so is "Always use `pnpm` instead of `npm`", so those two say the same thing. "Use tabs for indentation" and "Don't use tabs for indentation" may disagree. So may "Use `jest` for tests" and "Don't use `jest`; use `vitest`". Words are compared by their stem, so "stored" and "store" match. Tidy only proposes, so it errs towards flagging a pair.
 - `/never-say-it-twice:tidy` runs `tidy_report`. Claude then proposes one cleanup diff for you to accept.
 - If you edit one of the plugin's lines by hand, the ledger matches it again by its text. If you delete one, it counts as ended.
 
