@@ -22,6 +22,13 @@ In Claude Code:
 /plugin install never-say-it-twice --marketplace menafkasap/never-say-it-twice
 ```
 
+On a Claude Code version without `--marketplace`, add the marketplace first, then install from it:
+
+```
+/plugin marketplace add menafkasap/never-say-it-twice
+/plugin install never-say-it-twice@never-say-it-twice
+```
+
 Or from a shell:
 
 ```bash
