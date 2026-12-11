@@ -1,4 +1,4 @@
-"""What Claude's memory tools do: remember, recall and end.
+"""What Claude's memory tools do: remember, recall, end and broken.
 
 Every write happens under the project lock, scrubs secrets first, refuses duplicates,
 stops at possible conflicts until Claude says what the new line replaces, and puts
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import ends, globs, instructions, scrub, textsim
+from . import checks, ends, globs, instructions, scrub, textsim
 from .instructions import Line
 from .ledger import Entry, Ledger, LedgerError
 from .lock import project_lock
@@ -158,7 +158,11 @@ def _clean(root: Path, args: Any, env: List[str]) -> Tuple[Dict[str, Any], List[
         raise Refusal(f"Not kept: text plus why is {size} characters; keep it under {MAX_CHARS}. Shorten it.")
     where, found_where = scrub.scrub_tree(_clean_where(root, args.get("where")), env)
     until, found_until = scrub.scrub_tree(_clean_until(args.get("until")), env)
-    clean.update(kind=kind, where=where, until=until, new=bool(args.get("new")),
+    try:
+        check = checks.clean(root, args.get("check"))
+    except checks.CheckError as err:
+        raise Refusal(f"Not kept: {err}") from None
+    clean.update(kind=kind, where=where, until=until, check=check, new=bool(args.get("new")),
                  confirm_scope=bool(args.get("confirm_scope")))
     notes = []
     kinds = [k for k in found + found_where + found_until]
@@ -305,6 +309,22 @@ def _related_message(related: List[Candidate]) -> str:
             "ref (an id or FILE:LINE). If it is a separate rule, call again with new: true.")
 
 
+def _check_words(root: Path, entry: Entry) -> str:
+    """How a kept rule is checked, in one line, for remember and broken."""
+    after = checks.block_after()
+    ladder = ("an action that breaks it is blocked before it runs" if after == 0 else
+              "the first break gets a reminder, and the next attempt is blocked" if after == 1 else
+              f"each break gets a reminder; after {after} breaks the next attempt is blocked")
+    if entry.get("check"):
+        return f"Checked: {checks.describe(entry['check'])}; {ladder}."
+    compiled = checks.compile_text(root, str(entry.get("text") or ""), (entry.get("where") or {}).get("paths") or [],
+                                   bool(entry.get("until")))
+    if compiled:
+        return f"Checked, from its words: {checks.describe(compiled)}; {ladder}."
+    return ("No check: nothing an action does shows a break, so it stays a reminder. If one can (a path, a "
+            "command, text an edit adds), call remember again with replaces and a check.")
+
+
 def _remember(root: Path, args: Any) -> Outcome:
     env = sorted(scrub.env_values(root))
     a, notes = _clean(root, args, env)
@@ -368,6 +388,8 @@ def _remember(root: Path, args: Any) -> Outcome:
         if branch and not branch.startswith("#") and ends.branch_ref(root, branch) is None:
             notes.append(f"There is no branch `{branch}` yet: the rule ends once it exists, gets commits of its "
                          "own and they are merged.")
+    if a["check"]:
+        entry["check"] = a["check"]
     entry.update(breaks=[], stage="remind", history=[{"on": today(), "event": "kept"}])
 
     where_written = _write(root, ledger, entry, target, home_kind, claude_md_rel)
@@ -378,6 +400,7 @@ def _remember(root: Path, args: Any) -> Outcome:
                instructions.render(entry) if entry["home"] != "ledger" else entry["text"]]
     if entry.get("until"):
         message.append(f"It ends {_until_words(entry['until'])}.")
+    message.append(_check_words(root, entry))
     if target is not None:
         message.append(f"It replaces {target.ref}: {target.text}")
     message.extend(notes)
@@ -480,6 +503,12 @@ def describe(entry: Entry) -> str:
     parts.append(f"applies: {_where_words(entry.get('where') or {})}")
     if entry.get("until"):
         parts.append(f"ends {_until_words(entry['until'])}")
+    if entry.get("check"):
+        parts.append(f"check: {checks.describe(entry['check'])}")
+    breaks = len(entry.get("breaks") or [])
+    if breaks:
+        enforced = ", enforced" if breaks >= checks.block_after() and entry.get("status") == "active" else ""
+        parts.append(f"broken {breaks} time(s){enforced}")
     parts.append(f"in: {entry.get('home')}")
     if entry.get("status") == "ended":
         parts.append(f"ended {entry.get('ended_on')}: {entry.get('ended_because')}")
@@ -550,3 +579,75 @@ def _end(root: Path, args: Dict[str, Any]) -> Outcome:
     ledger.save(env)
     where = f" Removed it from {line.file}:{line.lineno}." if line is not None else ""
     return Outcome(True, f"Ended `{entry['id']}`: {reason}.{where}")
+
+
+# ---------------------------------------------------------------- broken
+
+def broken(root: Path, args: Any) -> Outcome:
+    try:
+        with project_lock(root):
+            return _broken(root, args if isinstance(args, dict) else {})
+    except (Refusal, LedgerError) as reason:
+        return Outcome(False, str(reason))
+
+
+def _broken(root: Path, args: Dict[str, Any]) -> Outcome:
+    ref = _one_line(args.get("ref"))
+    if not ref:
+        raise Refusal("Say which rule was broken: its id, FILE:LINE, or its text.")
+    env = sorted(scrub.env_values(root))
+    what = scrub.scrub(_one_line(args.get("what")), env)[0][:120]
+    try:
+        check = checks.clean(root, args.get("check"))
+    except checks.CheckError as err:
+        raise Refusal(f"Not recorded: {err}") from None
+    ledger = Ledger(root)
+    target = _resolve(root, ledger, ref)
+    if target is None:
+        raise Refusal(f"Can't find {ref!r}. Pass an id, FILE:LINE, or the line's text; recall lists what is kept.")
+    entry = target.entry
+    if entry is None:
+        assert target.line is not None
+        entry = checks.adopt(root, ledger, target.line)
+    if args.get("false_alarm"):
+        return _false_alarm(root, ledger, entry, check, what, env)
+    if not what:
+        raise Refusal("Say in a few words what was done, like \"edited src/generated/api.ts\", without secret values.")
+    current = check or checks._usable(entry.get("check")) or (
+        None if entry.get("check_off") else checks.compile_text(
+            root, str(entry.get("text") or ""), (entry.get("where") or {}).get("paths") or [], bool(entry.get("until"))))
+    if not current:
+        raise Refusal(f"Not recorded: `{entry['id']}` has no check, so nothing could stop the next attempt. Call "
+                      "broken again with a check: deny.paths, deny.commands or deny.text for what was done, or a "
+                      "gate. If no action can show a break of this rule, it can only stay a reminder: tell the user.")
+    if check:
+        entry["check"] = check
+        entry.pop("check_off", None)
+    blocked_now = checks.add_break(root, entry, what, by="user")
+    ledger.save(env)
+    count = len(entry.get("breaks") or [])
+    after = checks.block_after()
+    if count >= after:
+        state = (f"From now on {checks.describe(current)} is blocked before it runs. " if blocked_now else
+                 f"It was already enforced: {checks.describe(current)} is blocked. ")
+        state += f"Only the user can lift it, by typing /never-say-it-twice:allow {entry['id']} (for this session)."
+    else:
+        state = f"{after - count} more break(s) and {checks.describe(current)} is blocked."
+    return Outcome(True, f"Recorded break {count} of `{entry['id']}`: {what}. {state}")
+
+
+def _false_alarm(root: Path, ledger: Ledger, entry: Entry, check: Optional[Dict[str, Any]], what: str,
+                 env: List[str]) -> Outcome:
+    """A check stopped something that doesn't break its rule: narrow it, or let the rule be a reminder."""
+    if check:
+        entry["check"] = check
+        entry.pop("check_off", None)
+        result = f"Its check is now: {checks.describe(check)}."
+    else:
+        entry.pop("check", None)
+        entry["check_off"] = True
+        result = "It has no check now and stays a reminder; give a narrower check with broken if one fits."
+    checks.take_back(root, entry)
+    entry.setdefault("history", []).append({"on": today(), "event": "false alarm", "what": what})
+    ledger.save(env)
+    return Outcome(True, f"Noted a false alarm on `{entry['id']}`. {result}")

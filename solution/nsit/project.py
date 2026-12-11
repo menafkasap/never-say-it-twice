@@ -114,3 +114,19 @@ def relpath(root: Path, path: Path) -> str:
         return path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return path.as_posix()
+
+
+def project_path(root: Path, path: str, cwd: Optional[str] = None) -> Optional[str]:
+    """A path as the project-relative POSIX path, or None if it is outside the project."""
+    if not path:
+        return None
+    p = Path(os.path.expanduser(path))
+    if not p.is_absolute():
+        p = Path(cwd or root) / p
+    for candidate in (Path(os.path.normpath(p)), Path(os.path.realpath(p))):
+        try:
+            rel = candidate.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        return "" if rel == "." else rel
+    return None

@@ -4,5 +4,15 @@
   "description": "My entry for the Never say it twice challenge.",
   "author": {
     "name": "Menaf Kasap"
+  },
+  "userConfig": {
+    "block_after": {
+      "type": "number",
+      "title": "Breaks before a block",
+      "description": "How many times a kept rule may be broken, each time with a reminder, before the next attempt is blocked. 0 blocks from the first attempt.",
+      "default": 1,
+      "min": 0,
+      "max": 10
+    }
   }
 }

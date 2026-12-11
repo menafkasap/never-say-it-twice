@@ -31,6 +31,17 @@ class Cli(ProjectCase):
         self.assertIn("1 line(s) ended or replaced", done.stdout)
         self.assertIn("we moved to zoned timestamps", self.nsit("status", "--all").stdout)
 
+    def test_status_shows_checks_and_breaks(self):
+        self.write("CLAUDE.md", "# App\n\n- Never edit `src/legacy/` by hand.\n")
+        memory.remember(self.root, {"text": "Use `pnpm`, not `npm`", "where": "everywhere"})
+        memory.broken(self.root, {"ref": "use-pnpm-not-npm", "what": "ran npm install",
+                                  "check": {"deny": {"commands": ["^npm\\b"]}}})
+        memory.broken(self.root, {"ref": "CLAUDE.md:3", "what": "edited src/legacy/a.js"})
+        out = self.nsit("status").stdout
+        self.assertIn("keeps 1 line(s) for this project, and counts the breaks of 1 line(s) written by hand", out)
+        self.assertIn("checked: no commands matching `^npm\\b`; broken 1 time(s); enforced", out)
+        self.assertIn("written by hand; broken 1 time(s); enforced", out)
+
     def test_status_finds_the_project_from_a_subfolder(self):
         memory.remember(self.root, {"text": "Store dates in UTC", "where": "everywhere"})
         env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}

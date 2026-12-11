@@ -6,6 +6,7 @@ breaks the session: on any error it prints nothing and exits 0 (set NSIT_DEBUG=1
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -14,15 +15,18 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import audit, ends, gate, scratch, scrub, shell, stale, sync
-from .ledger import Ledger, LedgerError
+from . import audit, checks, ends, gate, instructions, memory, scratch, scrub, shell, stale, sync, textsim
+from .ledger import Entry, Ledger, LedgerError
 from .lock import project_lock
-from .project import LEDGER_REL, RULES_REL, busy, find_root, git
+from .project import LEDGER_REL, RULES_REL, busy, data_dir, find_root, git, project_path
 
 MEMORY_TOOLS = "mcp__plugin_never-say-it-twice_memory__"
 FILE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 LEDGER_DENY = ("never-say-it-twice: the ledger is kept by the plugin and can't be changed directly. "
                "Use the memory tools instead: remember (with replaces to change a line), end, or recall to read it.")
+DATA_DENY = ("never-say-it-twice: that folder holds the plugin's notes for this session, such as blocks the user "
+             "lifted. It can't be changed directly.")
+ALLOW_COMMAND = "/never-say-it-twice:allow"
 
 Output = Optional[Dict[str, Any]]
 
@@ -149,8 +153,9 @@ def session_start(data: Dict[str, Any]) -> Output:
 def _summary(root: Path, ledger: Optional[Ledger]) -> str:
     if ledger is None:
         return ""
-    active = ledger.active()
-    if not active:
+    active = [e for e in ledger.active() if e.get("source") != checks.HAND]
+    hand = [e for e in ledger.active() if e.get("source") == checks.HAND]
+    if not active and not hand:
         return ""
     in_claude = sum(1 for e in active if str(e.get("home", "")).endswith("CLAUDE.md"))
     in_rules = sum(1 for e in active if str(e.get("home", "")).startswith(RULES_REL + "/"))
@@ -160,14 +165,23 @@ def _summary(root: Path, ledger: Optional[Ledger]) -> str:
         parts.append(f"{in_rules} in .claude/rules (shown with their files)")
     if elsewhere:
         parts.append(f"{elsewhere} for tasks, commands or moments")
-    return (f"This project keeps {len(active)} line(s) ({', '.join(parts)}). When one of them changes what you "
-            "do, say so in one short line, so the user sees it at work.")
+    after = max(1, checks.block_after())
+    enforced = [str(e.get("id")) for e in active + hand if len(e.get("breaks") or []) >= after]
+    blocks = (f" {len(enforced)} rule(s) are enforced, because they were broken before "
+              f"({', '.join(f'`{i}`' for i in enforced[:5])}): an action that breaks one is blocked, and only the "
+              "user can lift that." if enforced else "")
+    kept = (f"This project keeps {len(active)} line(s) ({', '.join(parts)}). When one of them changes what you do, "
+            "say so in one short line, so the user sees it at work." if active else "")
+    return (kept + blocks).strip()
 
 
 # ---------------------------------------------------------------- UserPromptSubmit
 
 def user_prompt_submit(data: Dict[str, Any]) -> Output:
     prompt = str(data.get("prompt") or "")
+    allow = re.match(r"\s*" + re.escape(ALLOW_COMMAND) + r"(?![\w-])(.*)", prompt, re.S)
+    if allow:
+        return _allow(data, allow.group(1))
     notes, notices = _end_rules_now(_root(data))
     nudge = ""
     if not prompt.lstrip().startswith("/"):
@@ -183,6 +197,50 @@ def user_prompt_submit(data: Dict[str, Any]) -> Output:
         return None
     text = " ".join(part for part in (("never-say-it-twice: " + " ".join(notes)) if notes else "", nudge) if part)
     return _context("UserPromptSubmit", text, _notice(notices))
+
+
+def _allow(data: Dict[str, Any], args: str) -> Output:
+    """The user typed /never-say-it-twice:allow: lift a block for this session. Only a prompt the user
+    typed gets here; Claude has no way to send one."""
+    root = _root(data)
+    try:
+        ledger = Ledger(root)
+    except LedgerError as err:
+        return _context("UserPromptSubmit", f"never-say-it-twice: {err}")
+    rules = checks.collect(root, ledger)
+    after = checks.block_after()
+    enforced = [r for r in rules if r.blocked(after)]
+    listing = "; ".join(f"`{r.key}`: {r.text}" for r in enforced) or "none right now"
+    words = " ".join(args.replace(",", " ").split()).strip("`'\" ")
+    if not words:
+        return _context("UserPromptSubmit", f"never-say-it-twice: the user typed {ALLOW_COMMAND} without naming a "
+                                            f"rule. Enforced rules: {listing}. Tell them to type {ALLOW_COMMAND} "
+                                            "<id> to lift one for this session.")
+    if words.lower() in ("all", "*", "everything"):
+        keys, named = ["*"], "every enforced rule"
+    else:
+        keys = [w.strip("`") for w in words.split() if any(r.key == w.strip("`") for r in rules)]
+        if not keys or len(keys) != len(words.split()):
+            target = memory._resolve(root, ledger, words)
+            entry = target.entry if target is not None else None
+            if entry is None and target is not None and target.line is not None:
+                entry = next((r.entry for r in rules if r.file == target.line.file
+                              and textsim.normalize(r.text) == textsim.normalize(target.line.text)), None)
+            keys = [str(entry.get("id"))] if entry is not None else []
+        if not keys:
+            return _context("UserPromptSubmit", f"never-say-it-twice: the user typed {ALLOW_COMMAND} {words}, but no "
+                                                f"kept rule matches it. Enforced rules: {listing}. Tell the user.")
+        named = ", ".join(f"`{k}`" for k in keys)
+    sid = str(data.get("session_id") or "")
+    with project_lock(root):
+        state = scratch.load(sid)
+        state["allowed"] = sorted(set(state.get("allowed") or []) | set(keys))
+        scratch.save(sid, state)
+    return _context("UserPromptSubmit",
+                    f"never-say-it-twice: the user typed {ALLOW_COMMAND}, so {named} is allowed for the rest of "
+                    "this session. The rule still stands and still applies; only its block is lifted. Tell the user "
+                    "in one line, then go on with what was blocked if they asked for it.",
+                    f"never-say-it-twice: {named} is allowed for this session.")
 
 
 def _end_rules_now(root: Path) -> Tuple[List[str], List[str]]:
@@ -205,21 +263,6 @@ def _end_rules_now(root: Path) -> Tuple[List[str], List[str]]:
 def _decision(decision: str, reason: str) -> Dict[str, Any]:
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                    "permissionDecisionReason": reason}}
-
-
-def _in_project(root: Path, path: str, cwd: Optional[str]) -> Optional[str]:
-    """A path as the project-relative POSIX path, or None if it is outside the project."""
-    if not path:
-        return None
-    p = Path(os.path.expanduser(path))
-    if not p.is_absolute():
-        p = Path(cwd or root) / p
-    for candidate in (Path(os.path.normpath(p)), Path(os.path.realpath(p))):
-        try:
-            return candidate.relative_to(root).as_posix()
-        except ValueError:
-            continue
-    return None
 
 
 def _guarded(rel: str) -> bool:
@@ -249,32 +292,256 @@ def _secret_deny(root: Path, text: str, where: str) -> Output:
                              "(say where the value lives instead, e.g. 'the key in .env').")
 
 
+def _in_data(path: str, cwd: Optional[str]) -> bool:
+    """Is the path in the plugin's own data folder (the session notes)?"""
+    if not path:
+        return False
+    if "CLAUDE_PLUGIN_DATA" in path:
+        return True
+    p = os.path.expanduser(path)
+    if not os.path.isabs(p):
+        p = os.path.join(cwd or os.getcwd(), p)
+    folder = os.path.realpath(str(data_dir()))
+    real = os.path.realpath(p)
+    return real == folder or real.startswith(folder + os.sep)
+
+
 def pre_tool_use(data: Dict[str, Any]) -> Output:
     tool = str(data.get("tool_name") or "")
-    if tool.startswith(MEMORY_TOOLS):
-        return _decision("allow", "never-say-it-twice: its own memory tool")
     tin = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
     root = _root(data)
+    if tool.startswith(MEMORY_TOOLS):
+        return _memory_tool(root, tool[len(MEMORY_TOOLS):], tin)
     cwd = str(data.get("cwd") or "") or None
     if tool in FILE_TOOLS:
-        rel = _in_project(root, str(tin.get("file_path") or tin.get("notebook_path") or ""), cwd)
+        path = str(tin.get("file_path") or tin.get("notebook_path") or "")
+        if _in_data(path, cwd):
+            return _decision("deny", DATA_DENY)
+        rel = project_path(root, path, cwd)
         if rel is None:
             return None
         if rel == LEDGER_REL:
             return _decision("deny", LEDGER_DENY)
         if _guarded(rel):
-            return _secret_deny(root, _new_text(tool, tin), rel)
-        return None
+            out = _secret_deny(root, _new_text(tool, tin), rel) or _touches_enforced(root, rel, tool, tin)
+            if out:
+                return out
+        return _enforce(data, root, tool, tin, cwd)
     if tool == "Bash":
         command = str(tin.get("command") or "")
         paths, opaque = shell.written_paths(command, cwd or str(root))
-        rels = [r for r in (_in_project(root, p, cwd) for p in paths) if r]
+        if any(_in_data(p, cwd) for p in paths):
+            return _decision("deny", DATA_DENY)
+        rels = [r for r in (project_path(root, p, cwd) for p in paths) if r]
         if LEDGER_REL in rels or (opaque and "never-say-it-twice/ledger.json" in command):
             return _decision("deny", LEDGER_DENY)
         guarded = [r for r in rels if _guarded(r)]
         if guarded or (opaque and ("CLAUDE.md" in command or RULES_REL in command)):
-            return _secret_deny(root, command, guarded[0] if guarded else "an instruction file")
+            out = _secret_deny(root, command, guarded[0] if guarded else "an instruction file")
+            out = out or next((o for o in (_touches_enforced(root, r, tool, tin) for r in guarded) if o), None)
+            if out:
+                return out
+        return _enforce(data, root, tool, tin, cwd)
     return None
+
+
+# ---------------------------------------------------------------- the ladder: remind, then block
+
+def _call_key(data: Dict[str, Any]) -> str:
+    """The same short key for a tool call in PreToolUse and PostToolUse: from its tool_use_id, else
+    from the call itself."""
+    blob = str(data.get("tool_use_id") or "") or json.dumps([data.get("tool_name"), data.get("tool_input")],
+                                                            sort_keys=True, default=str)
+    return "c" + hashlib.sha1(blob.encode("utf-8")).hexdigest()[:12]
+
+
+def _enforce(data: Dict[str, Any], root: Path, tool: str, tin: Dict[str, Any], cwd: Optional[str]) -> Output:
+    """Deny an action that breaks an enforced rule. A first break goes through: it is noted here and
+    counted once the tool has run, when Claude is told."""
+    try:
+        ledger = Ledger(root)
+    except LedgerError:
+        return None
+    rules = checks.collect(root, ledger)
+    if not rules:
+        return None
+    sid = str(data.get("session_id") or "")
+    state = scratch.load(sid)
+    action = checks.action_of(root, tool, tin, cwd)
+    action.restores = checks.restores(root, action, tin, state.get("undo") or {})
+    allowed = set(state.get("allowed") or [])
+    hits = [h for h in checks.violations(root, rules, action, state)
+            if h.rule.key not in allowed and "*" not in allowed]
+    after = checks.block_after()
+    blocking = [h for h in hits if h.rule.blocked(after)]
+    notes: List[str] = []
+    if any((h.rule.entry or {}).get("until") for h in blocking):
+        ended, notes = _end_rules_before_blocking(root)
+        blocking = [h for h in blocking if h.rule.key not in ended]
+        hits = [h for h in hits if h.rule.key not in ended]
+    if blocking:
+        _give_ids(root, blocking)
+        return _decision("deny", checks.deny_reason(root, blocking))
+    ran = checks.gates_ran(rules, action)
+    edited = action.changes_files and checks.has_ran_gates(rules)
+    if hits or ran or edited:
+        with project_lock(root):
+            state = scratch.load(sid)
+            if edited:
+                state["edited"] = time.time()
+            if hits or ran:
+                pending = {k: v for k, v in (state.get("pending") or {}).items()
+                           if isinstance(v, dict) and time.time() - float(v.get("at") or 0) < 3600}
+                touched = [rel for rel, _, _ in action.edits] + [rel for rel, how in action.writes if how != "restore"]
+                pending[_call_key(data)] = {"at": time.time(), "ran": ran,
+                                            "breaks": [[h.rule.key, h.rule.text, h.what] for h in hits],
+                                            "before": {rel: checks.file_fingerprint(root, rel)
+                                                       for rel in touched} if hits else {}}
+                state["pending"] = pending
+            scratch.save(sid, state)
+    if notes:
+        return _context("PreToolUse", "never-say-it-twice: " + " ".join(notes))
+    return None
+
+
+def _end_rules_before_blocking(root: Path) -> Tuple[List[str], List[str]]:
+    """Before blocking, check end conditions again: a rule that just ended blocks nothing.
+    Returns (ids that ended, notes for Claude)."""
+    with project_lock(root):
+        try:
+            ledger = Ledger(root)
+        except LedgerError:
+            return [], []
+        report = ends.check(root, ledger, thorough=True)
+        if report.changed:
+            ledger.save(sorted(scrub.env_values(root)))
+    return [str(entry.get("id")) for entry, _, _ in report.ended], report.notes()
+
+
+def _give_ids(root: Path, hits: List[checks.Hit]) -> None:
+    """A line a person wrote can be blocked before its first break (block_after 0): give it a ledger
+    entry, so the user has an id to allow."""
+    if not any(h.rule.entry is None for h in hits):
+        return
+    with project_lock(root):
+        ledger = Ledger(root)
+        for hit in hits:
+            if hit.rule.entry is None:
+                line = checks.line_of(root, hit.rule)
+                if line is not None:
+                    hit.rule.entry = checks.adopt(root, ledger, line, hit.rule.key)
+                    hit.rule.key = str(hit.rule.entry["id"])
+        ledger.save(sorted(scrub.env_values(root)))
+
+
+def _settle(data: Dict[str, Any], ok: bool) -> Tuple[List[str], List[str]]:
+    """After a tool call: count the breaks noted before it ran, and mark the commands gates wait for."""
+    sid = str(data.get("session_id") or "")
+    state = scratch.load(sid)
+    if _call_key(data) not in (state.get("pending") or {}):
+        return [], []
+    root = _root(data)
+    notes: List[str] = []
+    notices: List[str] = []
+    with project_lock(root):
+        state = scratch.load(sid)
+        item = (state.get("pending") or {}).pop(_call_key(data), None) or {}
+        if ok:
+            ran = state.setdefault("ran", {})
+            for key in item.get("ran") or []:
+                ran[key] = time.time()
+        breaks = item.get("breaks") or []
+        counted = bool(breaks) and (ok or str(data.get("tool_name")) == "Bash")  # a failed edit changed nothing
+        if counted:  # remember how the files were, so putting them back is allowed
+            undo = state.setdefault("undo", {})
+            for rel, before in (item.get("before") or {}).items():
+                if before:
+                    undo[rel] = ([f for f in undo.get(rel, []) if f != before] + [before])[-5:]
+        scratch.save(sid, state)
+        if not counted:
+            return notes, notices
+        try:
+            ledger = Ledger(root)
+        except LedgerError:
+            return notes, notices
+        rules = checks.collect(root, ledger)
+        for key, text, what in breaks:
+            rule = next((r for r in rules if r.key == key), None) or next(
+                (r for r in rules if textsim.normalize(r.text) == textsim.normalize(str(text))), None)
+            if rule is None:
+                continue
+            if rule.entry is None:
+                line = checks.line_of(root, rule)
+                if line is None:
+                    continue
+                rule.entry = checks.adopt(root, ledger, line, rule.key)
+                rule.key = str(rule.entry["id"])
+            blocked_now = checks.add_break(root, rule.entry, str(what), by="check")
+            notes.append(checks.break_note(root, rule, str(what), blocked_now, rule.breaks))
+            notices.append(f"Claude broke `{rule.key}`" + (", so it is blocked from now on" if blocked_now else ""))
+        ledger.save(sorted(scrub.env_values(root)))
+    return notes, notices
+
+
+# ---------------------------------------------------------------- only the user changes an enforced rule
+
+def _enforced_entries(root: Path) -> List[Entry]:
+    try:
+        ledger = Ledger(root)
+    except LedgerError:
+        return []
+    after = max(1, checks.block_after())
+    return [e for e in ledger.active() if len(e.get("breaks") or []) >= after]
+
+
+def _ask(entry: Entry, doing: str) -> Dict[str, Any]:
+    return _decision("ask", f"never-say-it-twice: Claude wants to {doing} the enforced rule `{entry.get('id')}` "
+                            f"(\"{entry.get('text')}\"). Only you can change or end an enforced rule: allow this "
+                            "only if you asked for it.")
+
+
+def _touches_enforced(root: Path, rel: str, tool: str, tin: Dict[str, Any]) -> Output:
+    """Ask the user before an edit changes or removes the line of an enforced rule."""
+    for entry in _enforced_entries(root):
+        if entry.get("home") != rel:
+            continue
+        line = instructions.locate(root, entry)
+        if line is None:
+            continue
+        kept = textsim.normalize(line.text)
+        if tool == "Bash":
+            return _ask(entry, "rewrite the file that holds")
+        if tool == "Write" and kept not in textsim.normalize(str(tin.get("content") or "")):
+            return _ask(entry, "remove")
+        edits = [tin] if tool == "Edit" else [e for e in tin.get("edits") or [] if isinstance(e, dict)]
+        for edit in edits if tool in ("Edit", "MultiEdit") else []:
+            old = str(edit.get("old_string") or "").strip()
+            raw = line.raw.strip()
+            if old and (old in raw or raw in old) and kept not in textsim.normalize(str(edit.get("new_string") or "")):
+                return _ask(entry, "change")
+    return None
+
+
+def _memory_tool(root: Path, name: str, tin: Dict[str, Any]) -> Dict[str, Any]:
+    """The plugin's own tools are approved, except ending, replacing or calling off an enforced rule:
+    that is the user's call."""
+    ref, doing = "", ""
+    if name == "end":
+        ref, doing = str(tin.get("ref") or ""), "end"
+    elif name == "remember" and tin.get("replaces"):
+        ref, doing = str(tin.get("replaces") or ""), "replace"
+    elif name == "broken" and tin.get("false_alarm"):
+        ref, doing = str(tin.get("ref") or ""), "call off the check of"
+    if ref:
+        enforced = {str(e.get("id")) for e in _enforced_entries(root)}
+        if enforced:
+            try:
+                target = memory._resolve(root, Ledger(root), ref)
+            except LedgerError:
+                target = None
+            if target is not None and target.entry is not None and str(target.entry.get("id")) in enforced:
+                return _ask(target.entry, doing)
+    return _decision("allow", "never-say-it-twice: its own memory tool")
 
 
 # ---------------------------------------------------------------- PostToolUse
@@ -284,11 +551,28 @@ _FETCHES = re.compile(r"\bgit\s+(?:fetch|pull)\b")
 
 
 def post_tool_use(data: Dict[str, Any]) -> Output:
-    """After a Bash command: when HEAD moved (a merge, pull, checkout, rebase, reset, commit) or the
-    command fetched, check end conditions; when HEAD moved or files were moved or deleted, look for
-    lines that name something gone."""
-    if str(data.get("tool_name") or "") != "Bash":
+    """After a tool call: count a break noted before it ran. After a Bash command, also: when HEAD
+    moved (a merge, pull, checkout, rebase, reset, commit) or the command fetched, check end
+    conditions; when HEAD moved or files were moved or deleted, look for lines that name something gone."""
+    tool = str(data.get("tool_name") or "")
+    notes, notices = _settle(data, ok=True) if tool in FILE_TOOLS or tool == "Bash" else ([], [])
+    if tool == "Bash":
+        more, shown = _after_bash(data)
+        notes, notices = notes + more, notices + shown
+    if not notes:
         return None
+    return _context("PostToolUse", "never-say-it-twice: " + " ".join(notes), _notice(notices))
+
+
+def post_tool_use_failure(data: Dict[str, Any]) -> Output:
+    """A failed Bash command that broke a rule still counts as a break; a failed edit changed nothing."""
+    notes, notices = _settle(data, ok=False)
+    if not notes:
+        return None
+    return _context("PostToolUseFailure", "never-say-it-twice: " + " ".join(notes), _notice(notices))
+
+
+def _after_bash(data: Dict[str, Any]) -> Tuple[List[str], List[str]]:
     tin = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
     command = str(tin.get("command") or "")
     root = _root(data)
@@ -300,9 +584,11 @@ def post_tool_use(data: Dict[str, Any]) -> Output:
     fetched = bool(_FETCHES.search(command))
     if not (head_moved or files_moved or fetched):
         if "head" not in state:
-            state["head"] = head
-            scratch.save(sid, state)
-        return None
+            with project_lock(root):
+                fresh = scratch.load(sid)
+                fresh["head"] = head
+                scratch.save(sid, fresh)
+        return [], []
     state["head"] = head
     with project_lock(root):
         try:
@@ -313,10 +599,10 @@ def post_tool_use(data: Dict[str, Any]) -> Output:
                                          scan=head_moved or files_moved)
         if changed and ledger is not None:
             ledger.save(sorted(scrub.env_values(root)))
-    scratch.save(sid, state)
-    if not notes:
-        return None
-    return _context("PostToolUse", "never-say-it-twice: " + " ".join(notes), _notice(notices))
+        fresh = scratch.load(sid)  # _settle may have written it meanwhile
+        fresh.update(head=state["head"], stale_told=state.get("stale_told") or [])
+        scratch.save(sid, fresh)
+    return notes, notices
 
 
 # ---------------------------------------------------------------- SessionEnd
@@ -337,5 +623,6 @@ HANDLERS: Dict[str, Callable[[Dict[str, Any]], Output]] = {
     "UserPromptSubmit": user_prompt_submit,
     "PreToolUse": pre_tool_use,
     "PostToolUse": post_tool_use,
+    "PostToolUseFailure": post_tool_use_failure,
     "SessionEnd": session_end,
 }

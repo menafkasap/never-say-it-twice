@@ -28,6 +28,10 @@ If `remember` lists related lines, call it again with `replaces` (the new line c
 Use `recall` to answer "why do we ...?" and before going against something agreed. Use `end` when a rule no longer \
 holds. Use these tools rather than editing the plugin's lines yourself: they stamp, scrub and file each line.
 
+When a rule can be broken by an action (editing some files, running a command, adding some text, skipping a step \
+before a commit), give `remember` a check. Rules that keep getting broken are then blocked instead of reminded. When \
+the user says a rule was broken again, call `broken`. A block is only lifted by the user, never by you.
+
 When a kept line changes what you do, say so in one short line, so the user sees it at work."""
 
 _WHERE = {
@@ -42,6 +46,26 @@ _WHERE = {
         "tasks": {"type": "array", "items": {"type": "string"}},
         "before": {"type": "array", "items": {"type": "string"}},
         "at": {"type": "string", "enum": ["stop"]},
+    },
+}
+
+_CHECK = {
+    "type": "object",
+    "description": ("How to spot an action that breaks the rule, when one can: its first break gets a reminder, and "
+                    "the next attempt is blocked. deny.paths: globs no edit may touch (like src/generated/**). "
+                    "deny.commands: regexes no Bash command may match (like ^npm (i|install)\\b). deny.text: a regex "
+                    "no edit may add (like console\\.log\\(), only in deny.paths if given, else in where.paths. "
+                    "gate: before a command matching before (like ^git commit\\b), a command matching ran must have "
+                    "run since the last edit, or a file matching changed must have changed. instead: what to do "
+                    "instead, in a few words. Leave it out when no action shows a break (wording, naming, design)."),
+    "properties": {
+        "deny": {"type": "object", "properties": {
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "commands": {"type": "array", "items": {"type": "string"}},
+            "text": {"type": "string"}}},
+        "gate": {"type": "object", "properties": {
+            "before": {"type": "string"}, "ran": {"type": "string"}, "changed": {"type": "string"}}},
+        "instead": {"type": "string"},
     },
 }
 
@@ -90,6 +114,7 @@ TOOLS = [
                                            "\"Maria\". Empty for the user."},
                 "where": _WHERE,
                 "until": _UNTIL,
+                "check": _CHECK,
                 "replaces": {"type": "string",
                              "description": "The id, FILE:LINE or text of the line this one changes or replaces."},
                 "new": {"type": "boolean",
@@ -131,12 +156,35 @@ TOOLS = [
             "required": ["ref", "reason"],
         },
     },
+    {
+        "name": "broken",
+        "description": (
+            "Record that a kept rule was broken, when the user says so (\"you did it again\") or you see it. "
+            "Breaks count across sessions; after the first, the next attempt is blocked before it runs, so give "
+            "a check if the rule has none. Works on lines a person wrote in CLAUDE.md too. With false_alarm: "
+            "true, report that a check stopped or flagged something that doesn't break the rule, with a narrower "
+            "check if one fits."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ref": {"type": "string", "description": "The rule's id, FILE:LINE, or its text."},
+                "what": {"type": "string",
+                         "description": "What was done, in a few words, like \"edited src/generated/api.ts\". "
+                                        "No secret values."},
+                "check": _CHECK,
+                "false_alarm": {"type": "boolean",
+                                "description": "true when the check fired on something that doesn't break it."},
+            },
+            "required": ["ref", "what"],
+        },
+    },
 ]
 
 _CALLS: Dict[str, Callable[..., memory.Outcome]] = {
     "remember": memory.remember,
     "recall": memory.recall,
     "end": memory.end,
+    "broken": memory.broken,
 }
 
 

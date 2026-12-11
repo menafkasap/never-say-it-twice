@@ -10,7 +10,7 @@ import argparse
 from pathlib import Path
 from typing import Dict, List
 
-from . import audit, instructions, memory
+from . import audit, checks, instructions, memory
 from .ledger import Entry, Ledger, LedgerError
 from .lock import project_lock
 from .project import RULES_REL, find_root
@@ -29,6 +29,13 @@ def _describe(entry: Entry) -> str:
         bits.append("before finishing a turn")
     if entry.get("until"):
         bits.append("ends " + memory._until_words(entry["until"]))
+    if entry.get("source") == checks.HAND:
+        bits.append("written by hand")
+    if entry.get("check"):
+        bits.append("checked: " + checks.describe(entry["check"]))
+    breaks = len(entry.get("breaks") or [])
+    if breaks:
+        bits.append(f"broken {breaks} time(s)")
     if entry.get("stage") == "block":
         bits.append("enforced")
     return f"  {entry.get('id')}: {entry.get('text')} ({'; '.join(bits)})"
@@ -57,7 +64,9 @@ def status(root: Path, show_all: bool) -> int:
     if not ledger.entries:
         print("never-say-it-twice keeps nothing for this project yet.")
         return 0
-    print(f"never-say-it-twice keeps {len(active)} line(s) for this project.")
+    hand = sum(1 for e in active if e.get("source") == checks.HAND)
+    counted = f", and counts the breaks of {hand} line(s) written by hand" if hand else ""
+    print(f"never-say-it-twice keeps {len(active) - hand} line(s) for this project{counted}.")
     groups: Dict[str, List[Entry]] = {}
     for entry in active:
         groups.setdefault(str(entry.get("home") or "ledger"), []).append(entry)

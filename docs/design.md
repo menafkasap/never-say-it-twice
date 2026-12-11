@@ -107,7 +107,7 @@ solution/
 | `CLAUDE.md`, between the plugin's markers | Rules, decisions and lessons that apply everywhere. One line each, with why, who and date. | Yes, every session, loaded by Claude Code. | Yes |
 | `.claude/rules/<scope>.md` | Rules for one folder or kind of file, under `paths:`. | Only when Claude touches a matching file. | Yes |
 | `.claude/never-say-it-twice/ledger.json` | The bookkeeping for every kept line: who, when, why, scope, end, check, breaks and history. Also the text of task and moment rules, ended and replaced lines, and failure counts. | No. The hooks read it. | Yes, as shared team memory |
-| `${CLAUDE_PLUGIN_DATA}/sessions/<session>.json` | This session's scratch: rules already shown, failures seen, checkpoints passed, blocks you lifted. | No | No. It is outside the repo and deleted at session end. |
+| `${CLAUDE_PLUGIN_DATA}/sessions/<session>.json` | This session's scratch: rules already shown, failures seen, checkpoints passed, blocks you lifted, and short hashes of files from before a break, so that undoing it is allowed. | No | No. It is outside the repo and deleted at session end. |
 
 The plugin writes nothing else. It never stores prompts, transcripts, command output or `.env` values.
 
@@ -286,38 +286,60 @@ A rule is shown at most once per session, and that resets after `/compact` and `
 
 ### Job 6: Stop a rule being broken again
 
-**Checks.** A rule can carry a mechanical check, of two kinds:
+**Checks.** A rule can carry a check that names the actions which break it:
 
-- **`deny`** stops one of two things:
-  - edits to certain paths, through `Edit`, `Write`, `MultiEdit` or `NotebookEdit`, or through Bash commands that write there (`>`, `tee`, `sed -i`, `mv`, `cp`, `rm`, …);
-  - Bash commands that match a pattern, such as `^npm (i|install|ci)\b`.
-- **`gate`** says: before command X, require Y. Y is one of these:
-  - a command matching R has run since the last edit;
-  - the working tree changes a path that matches G.
+- **`deny.paths`:** globs that no edit may touch. This covers `Edit`, `Write`, `MultiEdit` and `NotebookEdit`, and Bash commands that write there (`>`, `tee`, `sed -i`, `mv`, `cp`, `rm`, …).
+- **`deny.commands`:** regexes that no Bash command may match, such as `^npm (i|install)\b`.
+- **`deny.text`:** a regex that no edit may add. It applies only in `deny.paths` when those are given, else in the rule's own paths. An edit that keeps a match already there is fine.
+- **`gate`:** before a command matching `before`, one of these must hold:
+  - a command matching `ran` has run since the last edit;
+  - a file matching `changed` has changed.
+- **`instead`:** what to do instead, in a few words.
+
+A check that would also catch ordinary things (`ls`, `git status`, an empty string, every file) is refused, with a reason Claude can act on.
 
 **Where checks come from.**
 
-1. Claude passes one when it keeps a rule that can be checked.
-2. The plugin compiles simple checks for rules a person wrote in `CLAUDE.md`. It handles three shapes:
-   - *never*, *don't* or *avoid* + an edit verb + a path in backticks;
-   - *never*, *don't* or *avoid* + *use* or *run* + a command in backticks;
-   - "use `X`, not `Y`".
+1. **Claude gives one** to `remember` when an action can show a break.
+2. **The plugin reads one from a rule's words.** This works for kept lines and for lines a person wrote in `CLAUDE.md` or `.claude/rules/`. It knows four shapes:
+   - *never*, *don't* or *avoid*, plus an edit verb and a path that exists ("Never edit `src/generated/`"). "It" and "these files" mean the line's one path, or the paths of its rules file.
+   - "leave X alone", "stay out of X", "X is read-only".
+   - *never* or *don't*, plus *run* or *use* and a command in backticks. Also "use `X`, not `Y`" and "`X` instead of `Y`", when Y is a program it knows.
+   - "run `X` before committing / pushing / merging / opening a PR". This one becomes a gate.
 
-   A line containing *unless*, *except* or *if* only ever gets reminders.
-3. When you say a rule was broken again, Claude calls `broken(rule, what, check)`.
+   A clause with a condition (*unless*, *except*, *if*, *when*, *only*, *without*, *before*, *after*, …) stays a reminder, because a check can't see the condition. *Until* is fine when the ledger ends the rule itself.
+3. **`broken(ref, what, check?)`.** When you say a rule was broken again, Claude calls it. If nothing can check the rule, the call is refused and asks for a check.
+
+**Reading a command.**
+
+- A command line is split into simple commands. The reader handles quotes, heredocs, comments, `sh -c`, one-line `$(...)` and wrappers such as `sudo`, `env` and `timeout`.
+- A command is also matched in shorter forms:
+  - without `run`: `pnpm run lint` is `pnpm lint`;
+  - without a runner: `npx jest` is `jest`;
+  - without options before its subcommand: `git -C repo commit` is `git commit`.
+- A commit message is text, not a command, even in a heredoc.
+- Inline code (`python -c`, `node <<EOF`) counts as a write when it names a denied path.
 
 **The ladder.**
 
-- **Break 1.** The action goes through. Right after it, Claude is told: "That broke rule X. Undo it; next time it's blocked." The break is recorded in the ledger.
-- **The next attempt.** It is denied before it runs. The reason gives the rule, why, who and when, and what to do instead. If the rule is one of the plugin's own `CLAUDE.md` lines, the line is tagged `[enforced]`. From then on there are no more reminders.
-- Breaks count across sessions. The threshold is a setting, `block_after`, with a default of 1.
-- Before blocking, the plugin checks the rule's end condition again.
+- **Break 1.** The action goes through. `PreToolUse` notes it, and once the tool has run, `PostToolUse` counts it in the ledger. Claude is told what broke which rule and what to do instead. It is also told to tell you, and to undo the action unless you asked for exactly this.
+  - A Bash command that failed still counts, through `PostToolUseFailure`.
+  - A failed edit changed nothing, so it doesn't count.
+- **From `block_after` breaks on, the next attempt is denied before it runs.**
+  - The threshold is a plugin setting from 0 to 10. The default is 1.
+  - The reason gives the rule, where it is, why, what to do instead, and how you lift the block.
+  - The plugin's own line is tagged `[enforced]`. A line a person wrote is never changed.
+  - A blocked attempt is not a break.
+- **Breaks count across sessions, in the ledger.** The first time a line a person wrote is broken, it gets a ledger entry marked "written by hand". Its breaks can then be counted, and you have an id to allow.
+- **Undoing a break is never blocked.** An edit that puts a file back as it was before a break goes through. The session scratch keeps only short hashes of the file contents for this. Removing a file git doesn't know yet is no break, and neither is `git checkout` or `git restore`.
+- **End conditions first.** Before blocking, the plugin checks end conditions again, so a rule that just ended blocks nothing.
 
 **The way out is yours.**
 
-- Only you can lift a block. Run `/never-say-it-twice:allow <id>` to lift it for this session, or end or edit the rule. The prompt hook only accepts `/never-say-it-twice:allow` from what *you* type, so Claude has no way to lift a block.
-- Claude can't edit the ledger directly either: `PreToolUse` denies that.
-- If a compiled check fires by mistake, Claude reports it with `broken(..., false_alarm: true)`, and the check is narrowed.
+- **`/never-say-it-twice:allow <id>`** (or `all`) lifts a block for this session. The prompt hook reads it from what you type. Claude can't call the skill (`disable-model-invocation`), and it can't write to the session scratch where allows are kept: `PreToolUse` denies that.
+- **Changing an enforced rule asks you first** (a `PreToolUse` `ask`). That covers ending it, replacing it, calling off its check, and editing its line.
+- **A false alarm:** Claude calls `broken(..., false_alarm: true)`, with a narrower check or with none. With none, the rule goes back to being a reminder. Either way, the break the check counted is taken back.
+- **The ledger:** Claude can't edit it directly either.
 
 ## 7. Never keep a secret
 
@@ -345,9 +367,9 @@ A match becomes `[secret removed]`. If an item is mostly secret, the plugin refu
 |---|---|---|---|
 | `SessionStart` | all | Checks end conditions and review dates, scans for stale anchors, runs the lint, follows hand edits, prunes old scratch files. | A short note: what ended, what's stale, how to keep things. |
 | `UserPromptSubmit` | (none) | Checks for signal words, task-rule triggers, `/never-say-it-twice:allow`, end conditions. | A nudge, the matching task rules, "rule ended". |
-| `PreToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit`, plus the memory tools | Approves the plugin's own memory tools. Blocks at the `block` stage, checkpoints, known-bad commands, the secret guard, the ledger guard. | An allow for the memory tools, a deny with a reason, or nothing. |
-| `PostToolUse` | The same, plus the memory tools | Reminds after a first break, nudges after a success that follows a failure, re-checks after git commands and file moves, records commands for `requires: ran`, notes memory-tool calls. | `additionalContext` |
-| `PostToolUseFailure` | `Bash` | Notes the failure, and attaches a matching lesson. | `additionalContext` |
+| `PreToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit`, plus the memory tools | Approves the plugin's own memory tools, but asks you before an enforced rule is ended, replaced or edited. Denies an action that breaks an enforced rule, a secret going into a kept file, and direct edits to the ledger or the session scratch. Notes a first break, and edits and commands that a gate waits for. | An allow or ask for the memory tools, a deny with a reason, or nothing. |
+| `PostToolUse` | `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit` | Counts a break noted before the tool ran, and tells Claude. Marks the commands a gate waits for. Re-checks after git commands and file moves. Later steps add a nudge after a success that follows a failure. | `additionalContext` |
+| `PostToolUseFailure` | The same | Counts a break by a failed Bash command. Step 4 adds noting the failure and attaching a matching lesson. | `additionalContext` |
 | `Stop` | (none) | The capture safety net, `at: stop` rules, writing counters to the ledger. | One block, or nothing. |
 | `SessionEnd` | (none) | Deletes the session scratch, well within its 1.5 s budget. | Nothing. |
 
